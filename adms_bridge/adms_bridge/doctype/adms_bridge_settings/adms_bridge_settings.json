@@ -1,0 +1,107 @@
+{
+ "creation": "2026-10-02 12:00:00.000000",
+ "modified": "2026-10-02 12:00:00.000000",
+ "modified_by": "Administrator",
+ "owner": "Administrator",
+ "docstatus": 0,
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "module": "ADMS Bridge",
+ "custom": 0,
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "states": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "name": "ADMS Bridge Settings",
+ "field_order": [
+  "enabled",
+  "devices_section",
+  "devices",
+  "import_section",
+  "log_type_mode",
+  "ignore_repeat_seconds",
+  "time_offset_minutes",
+  "diagnostics_section",
+  "debug_log_raw",
+  "log_retention_days"
+ ],
+ "fields": [
+  {
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "label": "Enabled",
+   "default": "1"
+  },
+  {
+   "fieldname": "devices_section",
+   "fieldtype": "Section Break",
+   "label": "Allowed Devices"
+  },
+  {
+   "fieldname": "devices",
+   "fieldtype": "Table",
+   "label": "Devices",
+   "options": "ADMS Bridge Device",
+   "description": "Add each machine by serial number. Punches from unlisted devices are refused. A refused device is written to ADMS Bridge Log together with its serial number."
+  },
+  {
+   "fieldname": "import_section",
+   "fieldtype": "Section Break",
+   "label": "Import Options"
+  },
+  {
+   "fieldname": "log_type_mode",
+   "fieldtype": "Select",
+   "label": "IN / OUT",
+   "options": "Leave blank (Shift Type decides)\nFrom device status",
+   "default": "Leave blank (Shift Type decides)",
+   "description": "Leave blank works with Shift Type > 'Alternating entries as IN and OUT during the same shift'."
+  },
+  {
+   "fieldname": "ignore_repeat_seconds",
+   "fieldtype": "Int",
+   "label": "Ignore Repeat Punch Within (Seconds)",
+   "default": "120",
+   "description": "A second punch by the same employee this close to an existing one is skipped (same finger twice, or the device re-sending)."
+  },
+  {
+   "fieldname": "time_offset_minutes",
+   "fieldtype": "Int",
+   "label": "Time Offset (Minutes)",
+   "default": "0",
+   "description": "Added to the device time before saving. Use only if the device clock differs from the site time zone."
+  },
+  {
+   "fieldname": "diagnostics_section",
+   "fieldtype": "Section Break",
+   "label": "Diagnostics"
+  },
+  {
+   "fieldname": "debug_log_raw",
+   "fieldtype": "Check",
+   "label": "Log Raw Requests",
+   "default": "1",
+   "description": "Write every request from a device to ADMS Bridge Log. Switch off once everything works."
+  },
+  {
+   "fieldname": "log_retention_days",
+   "fieldtype": "Int",
+   "label": "Keep Logs (Days)",
+   "default": "7"
+  }
+ ],
+ "issingle": 1,
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "share": 1
+  }
+ ]
+}
