@@ -6,7 +6,7 @@ ADMS devices call fixed root paths (/iclock/cdata ...), so this runs as a
 import traceback
 
 import frappe
-from frappe.utils import add_days, add_to_date, cint, now_datetime
+from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Response
 
@@ -15,6 +15,7 @@ from adms_bridge.adms.checkins import MAX_LISTED, import_punches
 
 PREFIX = "/iclock/"
 SETTINGS = "ADMS Bridge Settings"
+SEEN_EVERY = 60  # seconds between "this device is alive" updates
 
 
 def before_request():
@@ -51,17 +52,57 @@ def _serve(request) -> tuple[str, int]:
 	if cint(settings.debug_log_raw) and action != "getrequest":
 		_log("Info", f"{request.method} {request.path} ({action})", sn, _raw(request))
 
-	if action == "cdata":
-		if request.method == "GET":
-			return protocol.handshake_response(
-				sn,
-				stamp=(device.get("last_stamp") or "0"),
-				trans_flag_style=settings.trans_flag_style or "Text",
-				push_options=request.args.get("PushOptionsFlag") == "1",
-			), 200
-		if _is_attendance_upload(request):
-			_receive_attlog(request, settings, device, sn, label)
+	if action == "cdata" and request.method == "GET":
+		# A handshake means the device has just (re)connected and may still have a backlog to send,
+		# so it does not count as proof that every punch has arrived yet.
+		return protocol.handshake_response(
+			sn,
+			stamp=(device.get("last_stamp") or "0"),
+			trans_flag_style=settings.trans_flag_style or "Text",
+			push_options=request.args.get("PushOptionsFlag") == "1",
+		), 200
+
+	if action == "cdata" and _is_attendance_upload(request):
+		_receive_attlog(request, settings, device, sn, label)
+
+	_touch_device(settings, device)  # only reached after the upload (if any) was fully processed
 	return protocol.OK, 200
+
+
+def _touch_device(settings, device):
+	"""Remember when the device was last heard from, and move the Shift Types' sync point forward.
+
+	HRMS only turns check-ins into Attendance for shifts that ended BEFORE a Shift Type's
+	`last_sync_of_checkin`, and does nothing at all while it is empty. The official biometric sync
+	tool keeps it current after every pull; with push there is no pull, so we do it here.
+	"""
+	now = now_datetime()
+	seen = frappe.db.get_value("ADMS Bridge Device", device.name, "last_seen")
+	if seen and (now - get_datetime(seen)).total_seconds() < SEEN_EVERY:
+		return
+	frappe.db.set_value("ADMS Bridge Device", device.name, "last_seen", now, update_modified=False)
+	if cint(settings.advance_shift_sync):
+		_advance_shift_sync()
+
+
+def _advance_shift_sync():
+	"""Sync point = the oldest 'last heard from' among ALL enabled devices, so a silent device
+	(offline, or never connected) holds attendance back instead of marking its people absent."""
+	seen = frappe.get_all(
+		"ADMS Bridge Device",
+		filters={"parent": SETTINGS, "parenttype": SETTINGS, "enabled": 1},
+		pluck="last_seen",
+		parent_doctype=SETTINGS,
+	)
+	if not seen or any(value is None for value in seen):
+		return
+	frappe.db.set_value(
+		"Shift Type",
+		{"enable_auto_attendance": 1},
+		"last_sync_of_checkin",
+		min(get_datetime(value) for value in seen),
+		update_modified=False,
+	)
 
 
 def _is_attendance_upload(request) -> bool:

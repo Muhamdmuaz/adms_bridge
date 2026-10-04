@@ -20,6 +20,7 @@
   "devices",
   "import_section",
   "import_from",
+  "advance_shift_sync",
   "log_type_mode",
   "ignore_repeat_seconds",
   "time_offset_minutes",
@@ -57,6 +58,13 @@
    "fieldtype": "Datetime",
    "label": "Import Punches From",
    "description": "Punches before this date and time are ignored. A new machine re-sends its whole history; set this to today (after Employee IDs are ready) so old test punches never become check-ins."
+  },
+  {
+   "fieldname": "advance_shift_sync",
+   "fieldtype": "Check",
+   "label": "Keep Shift Type Sync Time Current",
+   "default": "1",
+   "description": "Sets 'Last Sync of Checkin' on every Shift Type that has Auto Attendance, from the time the machines were last heard from. Without it HRMS never creates Attendance. Leave ticked."
   },
   {
    "fieldname": "log_type_mode",

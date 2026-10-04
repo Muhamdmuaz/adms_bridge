@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.2.** Cross-checked against ZKTeco's PUSH SDK documentation and two open-source ADMS servers, and covered by
-> 19 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays).
+> **Status: v0.3.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 25 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -37,7 +37,8 @@ bench --site your-site install-app adms_bridge
 1. **Employee** → *Attendance Device ID* = the user ID shown on the machine, for **every** person who will punch
    (`007` and `7` count as the same). Only **Active** employees are matched.
 2. **Shift Type** → *Determine Check-in and Check-out* = **Alternating entries as IN and OUT during the same shift**,
-   *Enable Auto Attendance*, *Process Attendance After* = go-live date. Give every employee a **Shift Assignment** (or Default Shift),
+   *Enable Auto Attendance*, *Process Attendance After* = go-live date (leave *Last Sync of Checkin* alone: this app keeps it current).
+   Give every employee a **Shift Assignment** (or Default Shift),
    otherwise check-ins are saved but never become Attendance.
 3. **Site time zone** (System Settings) = the time zone the machine's clock shows.
 4. **ADMS Bridge Settings** → *Devices*: add the machine's **serial number** (machine: Menu → System Info → Device Info).
@@ -67,6 +68,12 @@ Check without the machine: `curl -i "https://yoursite.frappe.cloud/iclock/getreq
 - **Errors make the machine retry.** If the database fails the request answers HTTP 500 and the machine re-sends later; nothing is lost.
 - **Important:** punches whose user ID matches **no Active employee** are acknowledged (the machine considers them delivered) but **not saved**.
   They are listed in **ADMS Bridge Log**, so finish step 1 *before* switching the machine on.
+- **Attendance is created by HRMS, not instantly.** HRMS only marks a shift after it has ended (plus the Shift Type's
+  *Allow Check-out After Shift End Time*) and only if *Last Sync of Checkin* is later than that. HRMS leaves a Shift Type alone while that field is empty,
+  and the official biometric tool refreshes it after every pull. With push there is no pull, so this app sets it on every Shift Type with Auto Attendance,
+  from the time your machines were last heard from (about once a minute). With several machines the **oldest** one counts, so a silent or never-connected
+  machine holds attendance back instead of marking its people absent (disable a machine you no longer use). HRMS runs the marking hourly, so expect Attendance
+  roughly one to two hours after a shift ends. Switch this off with *Keep Shift Type Sync Time Current* if you manage that field yourself.
 - IN/OUT is left blank by default so the Shift Type's *Alternating* setting decides; or choose *From device status*
   (0/4 = IN, 1/5 = OUT) together with *Strictly based on Log Type*.
 - The machine's own clock is used as-is (use *Time Offset* only if it differs from the site time zone). The app never changes the machine's clock.
@@ -80,7 +87,7 @@ Check without the machine: `curl -i "https://yoursite.frappe.cloud/iclock/getreq
 | Handshake is logged but **no punches ever arrive** | Set *Handshake Upload Flag Style* to **Digits** (some firmware reads the upload flags as digits), punch again. |
 | Only `registry` / `push` requests appear, nothing else | A newer protocol flow. Copy the raw log entries, they show exactly what is needed. |
 | `... unmatched` warnings | Fill *Attendance Device ID* on those Employees (Active only). The listed punches must be entered by hand. |
-| Check-ins exist but no Attendance | Shift Type: *Enable Auto Attendance*, *Process Attendance After*, Shift Assignment, and the scheduler must be running. |
+| Check-ins exist but no Attendance | Wait for the shift to end plus the check-out allowance, and for the hourly run. Then check: Shift Type has *Enable Auto Attendance* and *Process Attendance After*; the Employee has a Shift Assignment (the Check-in shows its shift); *Last Sync of Checkin* is recent (if not, is the machine connected? see *Last Heard From* in ADMS Bridge Settings); the scheduler is running. |
 
 ## Security
 

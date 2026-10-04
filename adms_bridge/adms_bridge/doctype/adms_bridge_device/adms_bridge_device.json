@@ -18,7 +18,8 @@
   "serial_number",
   "device_name",
   "enabled",
-  "last_stamp"
+  "last_stamp",
+  "last_seen"
  ],
  "fields": [
   {
@@ -49,6 +50,13 @@
    "label": "Last Stamp",
    "read_only": 1,
    "description": "Set by the machine's own uploads so a reconnecting machine does not re-send its history."
+  },
+  {
+   "fieldname": "last_seen",
+   "fieldtype": "Datetime",
+   "label": "Last Heard From",
+   "read_only": 1,
+   "description": "Updated about once a minute while the machine is connected."
   }
  ],
  "istable": 1,
