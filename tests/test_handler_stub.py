@@ -1,7 +1,7 @@
 """Exercises the request flow against a tiny fake `frappe`. Skipped when real Frappe is installed.
 
-This checks OUR logic (routing, device allow-list, parsing, responses, commit-before-short-circuit).
-It does not replace a first run on a real bench - see README.
+This checks OUR logic (routing, device allow-list, old and new upload styles, stamps, de-duplication,
+start date, responses, commit-before-short-circuit). It does not replace a first run on a real bench.
 """
 import importlib
 import sys
@@ -29,7 +29,8 @@ class Row(types.SimpleNamespace):
 
 class FakeDB:
 	def __init__(self):
-		self.checkins, self.logs, self.commits, self.rollbacks = [], [], 0, 0
+		self.checkins, self.logs, self.commits, self.rollbacks, self.queries = [], [], 0, 0, 0
+		self.device_rows = []
 
 	def commit(self): self.commits += 1
 	def rollback(self, **kw): self.rollbacks += 1
@@ -37,28 +38,39 @@ class FakeDB:
 	def delete(self, *a, **k): pass
 	def get_single_value(self, *a): return 7
 
+	def set_value(self, doctype, name, field, value, update_modified=True):
+		assert doctype == "ADMS Bridge Device"
+		next(r for r in self.device_rows if r.name == name).__setattr__(field, value)
+
 	def exists(self, doctype, filters):
-		if doctype == "ADMS Bridge Log":
-			return any(l["device_sn"] == filters["device_sn"] for l in self.logs)
-		lo, hi = filters["time"][1]
-		return any(c["employee"] == filters["employee"] and lo <= c["time"] <= hi for c in self.checkins)
+		assert doctype == "ADMS Bridge Log"
+		return any(l["device_sn"] == filters["device_sn"] for l in self.logs)
 
 
 @pytest.fixture
 def env(monkeypatch):
 	db = FakeDB()
+	device = Row(name="row1", serial_number="SN-1", device_name="front-door", enabled=1, last_stamp=None)
+	db.device_rows = [device]
 	settings = Row(
 		enabled=1, log_type_mode="Leave blank (Shift Type decides)", ignore_repeat_seconds=120,
-		time_offset_minutes=0, debug_log_raw=0,
-		devices=[Row(serial_number="SN-1", device_name="front-door", enabled=1)],
+		time_offset_minutes=0, debug_log_raw=0, import_from=None, trans_flag_style="Text", devices=[device],
 	)
 	settings.get = lambda k, d=None: getattr(settings, k, d)
 
 	class Doc(types.SimpleNamespace):
 		def insert(self, **kw):
-			target = db.logs if self.doctype == "ADMS Bridge Log" else db.checkins
-			target.append(dict(vars(self)))
+			(db.logs if self.doctype == "ADMS Bridge Log" else db.checkins).append(dict(vars(self)))
 			return self
+
+	def get_all(doctype, filters=None, fields=None, limit_page_length=None):
+		db.queries += 1
+		if doctype == "Employee":
+			return [Row(name="EMP-0001", attendance_device_id="007"), Row(name="EMP-0002", attendance_device_id="8")]
+		assert doctype == "Employee Checkin"
+		who = set(filters["employee"][1])
+		lo, hi = filters["time"][1]
+		return [Row(employee=c["employee"], time=c["time"]) for c in db.checkins if c["employee"] in who and lo <= c["time"] <= hi]
 
 	fake = types.ModuleType("frappe")
 	fake.local = types.SimpleNamespace(request=None)
@@ -66,15 +78,17 @@ def env(monkeypatch):
 	fake.session = types.SimpleNamespace(user="Guest")
 	fake.set_user = lambda u: setattr(fake.session, "user", u)
 	fake.get_cached_doc = lambda name: settings
+	fake.clear_document_cache = lambda *a: None
 	fake.get_doc = lambda d: Doc(**d)
-	fake.get_all = lambda *a, **k: [Row(name="EMP-0001", attendance_device_id="007"), Row(name="EMP-0002", attendance_device_id="8")]
+	fake.get_all = get_all
 	fake.ValidationError = type("ValidationError", (Exception,), {})
 	utils = types.ModuleType("frappe.utils")
 	utils.add_days = lambda d, n: d + timedelta(days=n)
-	utils.add_to_date = lambda d, **k: d + timedelta(**{("minutes" if x == "minutes" else x): v for x, v in k.items() if x in ("seconds", "minutes", "hours")})
+	utils.add_to_date = lambda d, **k: d + timedelta(**{x: v for x, v in k.items() if x in ("seconds", "minutes", "hours", "days")})
 	utils.cint = lambda v: int(v or 0)
 	utils.now_datetime = datetime.now
 	utils.strip_html_tags = lambda s: s
+	utils.get_datetime = lambda v: v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
 	fake.utils = utils
 	monkeypatch.setitem(sys.modules, "frappe", fake)
 	monkeypatch.setitem(sys.modules, "frappe.utils", utils)
@@ -83,38 +97,75 @@ def env(monkeypatch):
 	handler = importlib.import_module("adms_bridge.adms.handler")
 
 	def call(method, path_qs, body=""):
-		builder = EnvironBuilder(path=path_qs.split("?")[0], query_string=path_qs.split("?")[1] if "?" in path_qs else "", method=method, data=body.encode(), content_type="text/plain")
-		request = Request(builder.get_environ())
-		fake.local.request = request
+		path, _, query = path_qs.partition("?")
+		builder = EnvironBuilder(path=path, query_string=query, method=method, data=body.encode(), content_type="text/plain")
+		fake.local.request = Request(builder.get_environ())
 		with pytest.raises(HTTPException) as caught:
 			handler.before_request()
 		resp = caught.value.response
 		return resp.status_code, resp.get_data(as_text=True)
 
-	return types.SimpleNamespace(call=call, db=db, settings=settings, fake=fake)
+	return types.SimpleNamespace(call=call, db=db, settings=settings, fake=fake, device=device, handler=handler)
 
 
 def test_other_urls_are_left_alone(env):
-	handler = importlib.import_module("adms_bridge.adms.handler")
 	env.fake.local.request = Request(EnvironBuilder(path="/app/home").get_environ())
-	assert handler.before_request() is None
+	assert env.handler.before_request() is None
 
 
 def test_handshake(env):
-	status, text = env.call("GET", "/iclock/cdata?SN=SN-1&options=all")
+	status, text = env.call("GET", "/iclock/cdata?SN=SN-1&options=all&pushver=2.4.1&PushOptionsFlag=1")
 	assert status == 200 and text.startswith("GET OPTION FROM: SN-1")
+	assert "ServerVer=2.4.1" in text and "PushOptions=" in text and "Stamp=0" in text
 	assert env.db.commits == 1
 
 
-def test_attendance_creates_checkins_once(env):
+def test_new_style_attendance_creates_checkins_once(env):
 	body = "7\t2026-10-02 08:55:01\t255\t15\n8\t2026-10-02 08:56:00\t255\t1\n99\t2026-10-02 08:57:00\t255\t1\n"
-	status, text = env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG", body)
-	assert (status, text) == (200, "OK\n")
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=111", body) == (200, "OK\n")
 	assert sorted(c["employee"] for c in env.db.checkins) == ["EMP-0001", "EMP-0002"]  # '007' matched '7'
 	assert env.db.checkins[0]["device_id"] == "front-door"
-	assert "1 unknown IDs" in env.db.logs[-1]["summary"]
-	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG", body)  # device re-sends: no duplicates
+	assert "1 unmatched" in env.db.logs[-1]["summary"]
+	assert "ID 99 at 2026-10-02 08:57:00" in env.db.logs[-1]["details"]  # dropped punch is not lost silently
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=111", body)  # device re-sends: no duplicates
 	assert len(env.db.checkins) == 2
+
+
+def test_original_protocol_upload_without_table_parameter(env):
+	"""Official PUSH SDK 2.0.1: attendance is POST /iclock/cdata?SN=..&Stamp=.. with no table=."""
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&Stamp=555", "7\t2026-10-02 09:00:00\t1\t0\r\n") == (200, "OK\n")
+	assert len(env.db.checkins) == 1
+
+
+def test_operation_log_upload_is_acknowledged_but_not_imported(env):
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&OpStamp=9", "USER PIN=7\tName=Ali\n") == (200, "OK\n")
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&table=OPERLOG&Stamp=9", "OPLOG 4\t0\n") == (200, "OK\n")
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&table=options", "~DeviceName=MB460") == (200, "OK\n")
+	assert env.db.checkins == []
+
+
+def test_stamp_is_remembered_and_returned_in_next_handshake(env):
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=424242", "7\t2026-10-02 09:00:00\t255\t15\n")
+	assert env.device.last_stamp == "424242"
+	_, text = env.call("GET", "/iclock/cdata?SN=SN-1&options=all")
+	assert "ATTLOGStamp=424242" in text.splitlines()
+
+
+def test_history_before_start_date_is_skipped(env):
+	env.settings.import_from = "2026-10-02 00:00:00"
+	body = "7\t2026-09-20 09:00:00\t255\t15\n7\t2026-10-02 09:00:00\t255\t15\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	assert [str(c["time"]) for c in env.db.checkins] == ["2026-10-02 09:00:00"]
+	assert "1 before start date" in env.db.logs[-1]["summary"]
+
+
+def test_large_replay_uses_a_fixed_number_of_queries(env):
+	start = datetime(2026, 10, 1, 6, 0, 0)
+	body = "".join(f"{pin}\t{(start + timedelta(minutes=10 * i)).strftime('%Y-%m-%d %H:%M:%S')}\t255\t15\n" for i in range(300) for pin in ("7", "8"))
+	env.db.queries = 0
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=9", body)[0] == 200
+	assert len(env.db.checkins) == 600
+	assert env.db.queries <= 3  # employees + one checkin lookup, independent of batch size
 
 
 def test_unknown_device_refused_and_logged_once(env):
@@ -123,7 +174,8 @@ def test_unknown_device_refused_and_logged_once(env):
 	assert len([l for l in env.db.logs if l["device_sn"] == "EVIL"]) == 1
 
 
-def test_getrequest_and_disabled(env):
-	assert env.call("GET", "/iclock/getrequest?SN=SN-1") == (200, "OK\n")
+def test_heartbeat_ping_registry_and_disabled(env):
+	for path in ("/iclock/getrequest?SN=SN-1", "/iclock/ping?SN=SN-1", "/iclock/registry?SN=SN-1"):
+		assert env.call("GET", path) == (200, "OK\n")
 	env.settings.enabled = 0
 	assert env.call("GET", "/iclock/getrequest?SN=SN-1")[0] == 503

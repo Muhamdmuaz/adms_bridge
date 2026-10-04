@@ -41,7 +41,23 @@ def test_pin_normalisation():
 	assert protocol.normalize_pin("EMP-01") == "EMP-01"
 
 
-def test_handshake_mentions_serial_and_uses_newlines():
+def test_handshake_follows_the_official_option_set():
 	text = protocol.handshake_response("ABC123")
-	assert text.startswith("GET OPTION FROM: ABC123\n")
-	assert "Realtime=1" in text and "\r" not in text and text.endswith("\n")
+	lines = text.splitlines()
+	assert lines[0] == "GET OPTION FROM: ABC123"
+	for wanted in ("Stamp=0", "ATTLOGStamp=0", "Realtime=1", "Encrypt=0", "ServerVer=2.4.1", "TransFlag=TransData AttLog"):
+		assert wanted in lines
+	assert "\r" not in text and text.endswith("\n")
+	assert not any(line.startswith("PushOptions=") for line in lines)
+
+
+def test_handshake_resumes_from_the_last_stamp():
+	lines = protocol.handshake_response("S", stamp="7788").splitlines()
+	assert "Stamp=7788" in lines and "ATTLOGStamp=7788" in lines
+
+
+def test_handshake_digit_style_and_push_options():
+	lines = protocol.handshake_response("S", trans_flag_style="Digits", push_options=True).splitlines()
+	assert "TransFlag=100000000000" in lines
+	assert any(line.startswith("PushOptions=RegDeviceType,") for line in lines)
+	assert "TransFlag=TransData AttLog" in protocol.handshake_response("S", trans_flag_style="nonsense")

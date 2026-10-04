@@ -19,10 +19,12 @@
   "devices_section",
   "devices",
   "import_section",
+  "import_from",
   "log_type_mode",
   "ignore_repeat_seconds",
   "time_offset_minutes",
   "diagnostics_section",
+  "trans_flag_style",
   "debug_log_raw",
   "log_retention_days"
  ],
@@ -51,6 +53,12 @@
    "label": "Import Options"
   },
   {
+   "fieldname": "import_from",
+   "fieldtype": "Datetime",
+   "label": "Import Punches From",
+   "description": "Punches before this date and time are ignored. A new machine re-sends its whole history; set this to today (after Employee IDs are ready) so old test punches never become check-ins."
+  },
+  {
    "fieldname": "log_type_mode",
    "fieldtype": "Select",
    "label": "IN / OUT",
@@ -76,6 +84,14 @@
    "fieldname": "diagnostics_section",
    "fieldtype": "Section Break",
    "label": "Diagnostics"
+  },
+  {
+   "fieldname": "trans_flag_style",
+   "fieldtype": "Select",
+   "label": "Handshake Upload Flag Style",
+   "options": "Text\nDigits",
+   "default": "Text",
+   "description": "Change to Digits only if the machine connects (handshake in the log) but never sends punches."
   },
   {
    "fieldname": "debug_log_raw",

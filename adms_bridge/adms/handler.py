@@ -11,7 +11,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Response
 
 from adms_bridge.adms import protocol
-from adms_bridge.adms.checkins import import_punches
+from adms_bridge.adms.checkins import MAX_LISTED, import_punches
 
 PREFIX = "/iclock/"
 SETTINGS = "ADMS Bridge Settings"
@@ -53,13 +53,27 @@ def _serve(request) -> tuple[str, int]:
 
 	if action == "cdata":
 		if request.method == "GET":
-			return protocol.handshake_response(sn), 200
-		if (request.args.get("table") or "").upper() == "ATTLOG":
-			_receive_attlog(request, settings, sn, label)
+			return protocol.handshake_response(
+				sn,
+				stamp=(device.get("last_stamp") or "0"),
+				trans_flag_style=settings.trans_flag_style or "Text",
+				push_options=request.args.get("PushOptionsFlag") == "1",
+			), 200
+		if _is_attendance_upload(request):
+			_receive_attlog(request, settings, device, sn, label)
 	return protocol.OK, 200
 
 
-def _receive_attlog(request, settings, sn, label):
+def _is_attendance_upload(request) -> bool:
+	"""Newer firmware says table=ATTLOG; the original protocol sends only Stamp=... for attendance
+	and OpStamp=... for operation logs."""
+	table = (request.args.get("table") or "").upper()
+	if table:
+		return table == "ATTLOG"
+	return "Stamp" in request.args and "OpStamp" not in request.args
+
+
+def _receive_attlog(request, settings, device, sn, label):
 	punches, bad_lines = protocol.parse_attlog(request.get_data().decode("utf-8", "replace"))
 
 	previous_user = frappe.session.user
@@ -71,22 +85,32 @@ def _receive_attlog(request, settings, sn, label):
 			log_type_mode=settings.log_type_mode,
 			repeat_seconds=cint(settings.ignore_repeat_seconds),
 			offset_minutes=cint(settings.time_offset_minutes),
+			import_from=settings.import_from,
 		)
 	finally:
 		frappe.set_user(previous_user)
 
-	unknown = sorted(summary["unknown_pins"])
-	problems = bool(summary["rejected"] or unknown or bad_lines)
+	# Only now (everything was processed) is it safe to remember how far this device has got.
+	stamp = (request.args.get("Stamp") or "").strip()
+	if stamp:
+		frappe.db.set_value("ADMS Bridge Device", device.name, "last_stamp", stamp, update_modified=False)
+		frappe.clear_document_cache(SETTINGS, SETTINGS)
+
+	unmatched = summary["unmatched"]
+	problems = bool(summary["rejected"] or unmatched or bad_lines)
 	details = []
-	if unknown:
-		details.append("No Active employee has this Attendance Device ID: " + ", ".join(unknown))
-	details += summary["reasons"]
+	if unmatched:
+		details.append(
+			"No Active employee has this Attendance Device ID, so these punches were NOT saved "
+			"(the device considers them delivered):\n" + "\n".join(unmatched[:MAX_LISTED])
+		)
+	details += summary["reasons"][:MAX_LISTED]
 	if bad_lines:
 		details.append("Lines that could not be read:\n" + "\n".join(bad_lines[:20]))
 	_log(
 		"Warning" if problems else "Info",
 		f"{len(punches)} punches: {summary['created']} created, {summary['repeat']} already recorded, "
-		f"{summary['rejected']} rejected, {len(unknown)} unknown IDs",
+		f"{summary['too_old']} before start date, {summary['rejected']} rejected, {len(unmatched)} unmatched",
 		sn,
 		"\n".join(details),
 	)

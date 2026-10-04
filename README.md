@@ -8,23 +8,22 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 ```
 
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
-Built for **Frappe Cloud** (also works on any self-hosted bench), Frappe / HRMS **v15 and v16**.
+Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.1, first release.** Logic is unit-tested (protocol parsing, device allow-list, de-duplication, responses),
-> but it has not yet been run on a real bench with a real machine. Expect to read **ADMS Bridge Log** on the first run
-> and adjust. The machine **must support HTTPS in its ADMS settings** (see Requirements).
+> **Status: v0.2.** Cross-checked against ZKTeco's PUSH SDK documentation and two open-source ADMS servers, and covered by
+> 19 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays).
+> **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
 
 - Frappe + **HRMS** v15 or v16 (Employee Checkin comes from HRMS).
-- A ZKTeco machine with **ADMS** and, because Frappe Cloud only serves HTTPS, an **HTTPS option** in its
-  *Cloud Server Settings*. Check this on the machine before anything else. If there is no HTTPS option, or the
-  TLS handshake fails, use a small relay instead (see *Fallback*).
-- The machine needs internet through its Ethernet port.
+- **Frappe Cloud:** custom apps need a **private bench** (a site on a plan of $25/month or more can be moved to one).
+- A ZKTeco machine with **ADMS** and, because Frappe Cloud only serves HTTPS, the **HTTPS** option in *Cloud Server Settings*.
+- The machine needs internet through its Ethernet port, and DNS if you enter a domain name.
 
 ## Install
 
-**Frappe Cloud:** Bench → *Apps* → *Add App* → *Add from GitHub* → pick this repository and the branch that matches your
+**Frappe Cloud:** Bench Group → *Apps* → *Add App* → *Add from GitHub* → pick this repository and the branch matching your
 bench (`version-15` or `version-16`) → *Deploy* → then *Site → Apps → Install App*.
 
 **Self-hosted:**
@@ -33,58 +32,61 @@ bench get-app https://github.com/<you>/adms_bridge --branch version-16
 bench --site your-site install-app adms_bridge
 ```
 
-## Set up (four places)
+## Set up (do it in this order)
 
-1. **Employee** → *Attendance Device ID* = the user ID shown on the machine (`007` and `7` are treated as the same).
-2. **Shift Type** → *Determine Check-in and Check-out* = **Alternating entries as IN and OUT during the same shift**, and *Enable Auto Attendance*.
-3. **ADMS Bridge Settings** → *Devices* → add a row with the machine's **serial number**
-   (machine: Menu → System Info → Device Info). Leave *Log Raw Requests* ticked for the first days.
-4. **On the machine:** Menu → COMM. → **Cloud Server Settings**
-   - Server mode / type: **ADMS**
-   - *Enable Domain Name*: **ON**
+1. **Employee** → *Attendance Device ID* = the user ID shown on the machine, for **every** person who will punch
+   (`007` and `7` count as the same). Only **Active** employees are matched.
+2. **Shift Type** → *Determine Check-in and Check-out* = **Alternating entries as IN and OUT during the same shift**,
+   *Enable Auto Attendance*, *Process Attendance After* = go-live date. Give every employee a **Shift Assignment** (or Default Shift),
+   otherwise check-ins are saved but never become Attendance.
+3. **Site time zone** (System Settings) = the time zone the machine's clock shows.
+4. **ADMS Bridge Settings** → *Devices*: add the machine's **serial number** (machine: Menu → System Info → Device Info).
+   Set **Import Punches From** to the go-live moment. Leave *Log Raw Requests* ticked for the first days.
+5. **Last, on the machine:** Menu → COMM. → **Cloud Server Settings**
+   - Server mode: **ADMS**, *Enable Domain Name* **ON**
    - *Server Address*: your site's domain only, e.g. `yourcompany.frappe.cloud` (no `https://`, no path)
-   - *Server Port*: **443**, and switch **HTTPS ON** if the menu has it.
+   - *Server Port*: **443**, **HTTPS ON**
 
-Punch a finger/face. Within a minute or two you should see **ADMS Bridge Log** entries and then **Employee Checkin** records.
+Check without the machine: `curl -i "https://yoursite.frappe.cloud/iclock/getrequest?SN=TEST"` should answer **403 UNKNOWN DEVICE**
+(that means the app is live) and write a warning to **ADMS Bridge Log**.
 
 ## What it does with each request
 
 | Machine calls | App does |
 |---|---|
-| `GET /iclock/cdata` (handshake) | replies with the options text the machine expects |
-| `POST /iclock/cdata?table=ATTLOG` | creates Employee Checkins; replies `OK` |
-| `GET /iclock/getrequest`, `POST /iclock/devicecmd` | replies `OK` |
+| `GET /iclock/cdata?options=all` (handshake) | replies with the options the machine expects, including the last `Stamp` it uploaded |
+| `POST /iclock/cdata?table=ATTLOG` (newer firmware) or `...&Stamp=` without `table` (original protocol) | creates Employee Checkins; replies `OK` |
+| other uploads (`OPERLOG`, `options`, photos) | replies `OK`, ignored |
+| `GET /iclock/getrequest`, `/iclock/ping`, `/iclock/registry`, `/iclock/push`, `POST /iclock/devicecmd` | replies `OK` |
 | anything from an unlisted serial number | refused (403) and logged once an hour |
 
-- **Safe to re-send.** If the machine re-sends old punches, anything already recorded is skipped
-  (same employee within *Ignore Repeat Punch Within*, default 120 s).
-- **No punch is lost on errors.** If the database has a problem the request fails with HTTP 500 and the machine retries later.
-- **Rejected punches are explained** in the log (inactive employee, no matching Attendance Device ID, ...).
-- IN/OUT: by default left blank, so the Shift Type's *Alternating* setting decides. Or choose *From device status*
-  (0/4 = IN, 1/5 = OUT) if you use *Strictly based on Log Type*.
-- The machine's own clock is used as-is. Keep it on the same time zone as your site (or use *Time Offset*).
+- **No history flood.** The first time, a machine may re-send everything it stored. Punches before *Import Punches From* are skipped,
+  and after each successful upload the app remembers the machine's `Stamp` and returns it at the next handshake so it resumes where it stopped.
+- **Safe to re-send.** A punch within *Ignore Repeat Punch Within* (default 120 s) of an existing check-in is skipped. A whole batch needs
+  only a fixed number of database queries, however large it is.
+- **Errors make the machine retry.** If the database fails the request answers HTTP 500 and the machine re-sends later; nothing is lost.
+- **Important:** punches whose user ID matches **no Active employee** are acknowledged (the machine considers them delivered) but **not saved**.
+  They are listed in **ADMS Bridge Log**, so finish step 1 *before* switching the machine on.
+- IN/OUT is left blank by default so the Shift Type's *Alternating* setting decides; or choose *From device status*
+  (0/4 = IN, 1/5 = OUT) together with *Strictly based on Log Type*.
+- The machine's own clock is used as-is (use *Time Offset* only if it differs from the site time zone). The app never changes the machine's clock.
 
 ## Troubleshooting
 
 | You see | Likely cause |
 |---|---|
-| No log entries at all | Machine cannot reach the site: DNS/Internet, wrong domain, port, or **HTTPS/TLS not accepted by the machine** (some firmware lacks SNI or newer TLS). Use the machine's *Network Diagnosis*; if HTTPS cannot work, use the relay fallback. |
+| Nothing in the log, `curl` above works | The machine cannot connect: DNS/Internet, wrong domain/port, or its HTTPS/TLS is not accepted. Use the machine's *Network Diagnosis*. |
 | `Refused device with serial number ...` | Add that serial under ADMS Bridge Settings → Devices. |
-| Handshake logged but no punches arrive | Machine ignored our options. Compare the raw request in the log with `handshake_response()` in `adms_bridge/adms/protocol.py` and adjust. |
-| `No Active employee has this Attendance Device ID` | Fill *Attendance Device ID* on Employee (Active employees only). |
-| Checkins exist but no Attendance | Shift Type: enable *Auto Attendance*, assign the shift, check *Process Attendance After* and the scheduler. |
+| Handshake is logged but **no punches ever arrive** | Set *Handshake Upload Flag Style* to **Digits** (some firmware reads the upload flags as digits), punch again. |
+| Only `registry` / `push` requests appear, nothing else | A newer protocol flow. Copy the raw log entries, they show exactly what is needed. |
+| `... unmatched` warnings | Fill *Attendance Device ID* on those Employees (Active only). The listed punches must be entered by hand. |
+| Check-ins exist but no Attendance | Shift Type: *Enable Auto Attendance*, *Process Attendance After*, Shift Assignment, and the scheduler must be running. |
 
 ## Security
 
 ADMS has **no real authentication**: the serial number is the only identity. This app refuses unknown serial numbers and
-only ever *creates* check-ins for existing Active employees, but treat the serial as semi-secret. Switch *Log Raw
-Requests* off once things work. Keep Frappe Cloud's HTTPS on (it is by default).
-
-## Fallback (if the machine cannot do HTTPS)
-
-Run a tiny relay that accepts plain-HTTP ADMS from the machine and forwards punches to your site over HTTPS
-(`add_log_based_on_employee_field` in HRMS, authenticated with an API key). The protocol helpers in
-`adms_bridge/adms/protocol.py` are pure Python and reusable for that.
+only ever *creates* check-ins for existing Active employees, but treat the serial number as semi-secret. Switch *Log Raw
+Requests* off once things work.
 
 ## Development
 

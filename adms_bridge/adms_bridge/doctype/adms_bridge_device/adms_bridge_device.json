@@ -17,7 +17,8 @@
  "field_order": [
   "serial_number",
   "device_name",
-  "enabled"
+  "enabled",
+  "last_stamp"
  ],
  "fields": [
   {
@@ -41,6 +42,13 @@
    "label": "Enabled",
    "default": "1",
    "in_list_view": 1
+  },
+  {
+   "fieldname": "last_stamp",
+   "fieldtype": "Data",
+   "label": "Last Stamp",
+   "read_only": 1,
+   "description": "Set by the machine's own uploads so a reconnecting machine does not re-send its history."
   }
  ],
  "istable": 1,

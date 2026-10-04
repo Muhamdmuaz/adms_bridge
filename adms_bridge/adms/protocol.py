@@ -86,23 +86,48 @@ def normalize_pin(pin) -> str:
 	return (pin.lstrip("0") or "0") if pin.isdigit() else pin
 
 
-def handshake_response(sn: str) -> str:
-	"""Answer to GET /iclock/cdata: tells the device how to behave."""
-	return (
-		"\n".join(
-			[
-				f"GET OPTION FROM: {sn}",
-				"ATTLOGStamp=None",
-				"OPERLOGStamp=9999",
-				"ATTPHOTOStamp=None",
-				"ErrorDelay=30",
-				"Delay=10",
-				"TransTimes=00:00;14:05",
-				"TransInterval=1",
-				"TransFlag=TransData AttLog",
-				"Realtime=1",
-				"Encrypt=None",
-			]
-		)
-		+ "\n"
-	)
+TRANS_FLAGS = {
+	# Attendance only. Text form is what most ADMS servers send; digit form is the 12-position mask
+	# some newer firmware documents (position 1 = attendance records).
+	"Text": "TransData AttLog",
+	"Digits": "100000000000",
+}
+
+PUSH_OPTIONS = (
+	"RegDeviceType,FingerFunOn,FaceFunOn,FPVersion,FaceVersion,NetworkType,"
+	"HardwareId3,HardwareId5,HardwareId56,LicenseStatus3,LicenseStatus5,LicenseStatus56"
+)
+
+
+def handshake_response(
+	sn: str,
+	*,
+	stamp: str = "0",
+	trans_flag_style: str = "Text",
+	push_options: bool = False,
+) -> str:
+	"""Answer to GET /iclock/cdata?options=all: tells the device how to behave.
+
+	`stamp` is the last attendance Stamp this server acknowledged for the device, so a reconnecting
+	device resumes after it instead of re-sending its whole history.
+	"""
+	lines = [
+		f"GET OPTION FROM: {sn}",
+		f"Stamp={stamp}",
+		"OpStamp=0",
+		f"ATTLOGStamp={stamp}",
+		"OPERLOGStamp=0",
+		"ATTPHOTOStamp=0",
+		"ErrorDelay=60",
+		"Delay=30",
+		"TransTimes=00:00;14:05",
+		"TransInterval=1",
+		f"TransFlag={TRANS_FLAGS.get(trans_flag_style, TRANS_FLAGS['Text'])}",
+		"Realtime=1",
+		"Encrypt=0",
+		"ServerVer=2.4.1",
+		"PushProtVer=2.4.1",
+	]
+	if push_options:  # device sent PushOptionsFlag=1
+		lines.append(f"PushOptions={PUSH_OPTIONS}")
+	return "\n".join(lines) + "\n"
