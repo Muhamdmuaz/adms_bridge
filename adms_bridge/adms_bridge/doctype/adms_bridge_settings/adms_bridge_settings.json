@@ -64,7 +64,7 @@
    "fieldtype": "Check",
    "label": "Keep Shift Type Sync Time Current",
    "default": "1",
-   "description": "Sets 'Last Sync of Checkin' on every Shift Type that has Auto Attendance, from the time the machines were last heard from. Without it HRMS never creates Attendance. Leave ticked."
+   "description": "Sets 'Last Sync of Checkin' on every Shift Type with Auto Attendance, from the time the machines were last heard from, so a day with the machine offline is not marked Absent. Leave HRMS's own 'Automatically update Last Sync of Checkin' OFF on those Shift Types, because it is time based and ignores whether the machine was online."
   },
   {
    "fieldname": "log_type_mode",

@@ -42,7 +42,8 @@ class FakeDB:
 
 	def get_value(self, doctype, name, field):
 		assert doctype == "ADMS Bridge Device"
-		return getattr(next(r for r in self.device_rows if r.name == name), field, None)
+		row = next(r for r in self.device_rows if r.name == name)
+		return tuple(getattr(row, f, None) for f in field) if isinstance(field, list) else getattr(row, field, None)
 
 	def set_value(self, doctype, name, field, value, update_modified=True):
 		if doctype == "Shift Type":
@@ -61,7 +62,7 @@ class FakeDB:
 @pytest.fixture
 def env(monkeypatch):
 	db = FakeDB()
-	device = Row(name="row1", serial_number="SN-1", device_name="front-door", enabled=1, last_stamp=None, last_seen=None)
+	device = Row(name="row1", serial_number="SN-1", device_name="front-door", enabled=1, last_stamp=None, last_seen=None, last_handshake=None)
 	db.device_rows = [device]
 	settings = Row(
 		enabled=1, log_type_mode="Leave blank (Shift Type decides)", ignore_repeat_seconds=120,
@@ -206,6 +207,19 @@ def test_heartbeat_moves_shift_sync_point_so_attendance_can_be_created(env):
 def test_handshake_alone_does_not_advance_it(env):
 	env.call("GET", "/iclock/cdata?SN=SN-1&options=all")
 	assert env.device.last_seen is None and env.db.shift_updates == 0
+	assert env.device.last_handshake == datetime(2026, 10, 5, 9, 0, 0)
+
+
+def test_reconnected_device_gets_time_to_upload_its_backlog(env):
+	"""After an outage the machine reconnects and sends what it stored. Moving the sync point at once could
+	let HRMS mark people Absent before those punches arrive."""
+	env.call("GET", "/iclock/cdata?SN=SN-1&options=all")
+	env.clock.now += timedelta(seconds=90)
+	env.call("GET", "/iclock/getrequest?SN=SN-1")  # heartbeat right after reconnecting
+	assert env.db.shift_updates == 0
+	env.clock.now += timedelta(seconds=215)  # 305 s after the handshake
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert env.db.shift_updates == 1 and env.db.shift_sync["Day"] == datetime(2026, 10, 5, 9, 5, 5)
 
 
 def test_updates_are_throttled_to_once_a_minute(env):
@@ -219,7 +233,7 @@ def test_updates_are_throttled_to_once_a_minute(env):
 
 
 def test_silent_second_device_holds_attendance_back(env):
-	env.db.device_rows.append(Row(name="row2", serial_number="SN-2", device_name="gate", enabled=1, last_stamp=None, last_seen=None))
+	env.db.device_rows.append(Row(name="row2", serial_number="SN-2", device_name="gate", enabled=1, last_stamp=None, last_seen=None, last_handshake=None))
 	env.call("GET", "/iclock/getrequest?SN=SN-1")
 	assert env.db.shift_updates == 0  # SN-2 never connected: do not mark its people absent
 	env.db.device_rows[1].last_seen = datetime(2026, 10, 5, 8, 30, 0)

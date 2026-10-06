@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.3.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 25 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point).
+> **Status: v0.3.1.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 26 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -37,7 +37,8 @@ bench --site your-site install-app adms_bridge
 1. **Employee** → *Attendance Device ID* = the user ID shown on the machine, for **every** person who will punch
    (`007` and `7` count as the same). Only **Active** employees are matched.
 2. **Shift Type** → *Determine Check-in and Check-out* = **Alternating entries as IN and OUT during the same shift**,
-   *Enable Auto Attendance*, *Process Attendance After* = go-live date (leave *Last Sync of Checkin* alone: this app keeps it current).
+   *Enable Auto Attendance*, *Process Attendance After* = go-live date, a *Holiday List* (otherwise weekly offs can be marked Absent).
+   Leave *Last Sync of Checkin* alone and keep HRMS's *Automatically update Last Sync of Checkin* **OFF**: this app keeps the time current (see below).
    Give every employee a **Shift Assignment** (or Default Shift),
    otherwise check-ins are saved but never become Attendance.
 3. **Site time zone** (System Settings) = the time zone the machine's clock shows.
@@ -73,7 +74,10 @@ Check without the machine: `curl -i "https://yoursite.frappe.cloud/iclock/getreq
   and the official biometric tool refreshes it after every pull. With push there is no pull, so this app sets it on every Shift Type with Auto Attendance,
   from the time your machines were last heard from (about once a minute). With several machines the **oldest** one counts, so a silent or never-connected
   machine holds attendance back instead of marking its people absent (disable a machine you no longer use). HRMS runs the marking hourly, so expect Attendance
-  roughly one to two hours after a shift ends. Switch this off with *Keep Shift Type Sync Time Current* if you manage that field yourself.
+  roughly one to two hours after a shift ends. After a machine reconnects, the sync time is held back for 5 minutes so its backlog can arrive first.
+  HRMS has its own *Automatically update Last Sync of Checkin* switch, which simply moves the time to the end of each shift whether or not the machine was online:
+  a day with the machine offline would then be marked Absent for everyone. Use that switch **instead of** this feature only if you prefer simplicity
+  (and then untick *Keep Shift Type Sync Time Current*); never both.
 - IN/OUT is left blank by default so the Shift Type's *Alternating* setting decides; or choose *From device status*
   (0/4 = IN, 1/5 = OUT) together with *Strictly based on Log Type*.
 - The machine's own clock is used as-is (use *Time Offset* only if it differs from the site time zone). The app never changes the machine's clock.

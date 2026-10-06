@@ -19,7 +19,8 @@
   "device_name",
   "enabled",
   "last_stamp",
-  "last_seen"
+  "last_seen",
+  "last_handshake"
  ],
  "fields": [
   {
@@ -57,6 +58,13 @@
    "label": "Last Heard From",
    "read_only": 1,
    "description": "Updated about once a minute while the machine is connected."
+  },
+  {
+   "fieldname": "last_handshake",
+   "fieldtype": "Datetime",
+   "label": "Last Connected",
+   "read_only": 1,
+   "description": "When the machine last (re)connected. Shift Type sync time is held back for a few minutes after this."
   }
  ],
  "istable": 1,

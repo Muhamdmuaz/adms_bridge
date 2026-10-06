@@ -16,6 +16,7 @@ from adms_bridge.adms.checkins import MAX_LISTED, import_punches
 PREFIX = "/iclock/"
 SETTINGS = "ADMS Bridge Settings"
 SEEN_EVERY = 60  # seconds between "this device is alive" updates
+SETTLE_AFTER_HANDSHAKE = 300  # a freshly reconnected device may still be uploading its backlog
 
 
 def before_request():
@@ -55,6 +56,7 @@ def _serve(request) -> tuple[str, int]:
 	if action == "cdata" and request.method == "GET":
 		# A handshake means the device has just (re)connected and may still have a backlog to send,
 		# so it does not count as proof that every punch has arrived yet.
+		frappe.db.set_value("ADMS Bridge Device", device.name, "last_handshake", now_datetime(), update_modified=False)
 		return protocol.handshake_response(
 			sn,
 			stamp=(device.get("last_stamp") or "0"),
@@ -77,7 +79,9 @@ def _touch_device(settings, device):
 	tool keeps it current after every pull; with push there is no pull, so we do it here.
 	"""
 	now = now_datetime()
-	seen = frappe.db.get_value("ADMS Bridge Device", device.name, "last_seen")
+	seen, handshake = frappe.db.get_value("ADMS Bridge Device", device.name, ["last_seen", "last_handshake"])
+	if handshake and (now - get_datetime(handshake)).total_seconds() < SETTLE_AFTER_HANDSHAKE:
+		return  # just reconnected: wait until its backlog has had time to arrive
 	if seen and (now - get_datetime(seen)).total_seconds() < SEEN_EVERY:
 		return
 	frappe.db.set_value("ADMS Bridge Device", device.name, "last_seen", now, update_modified=False)
