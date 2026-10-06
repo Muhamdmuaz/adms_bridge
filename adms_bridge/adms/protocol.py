@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time, timedelta
 
 OK = "OK\n"
 
@@ -31,6 +31,42 @@ class Punch:
 	time: datetime  # device clock, naive
 	status: int | None = None
 	verify: int | None = None  # 1 finger, 15 face, 3 password, 4 card ...
+
+
+@dataclass(frozen=True)
+class RoundRule:
+	"""Punches from `before` minutes ahead of `round_to` up to `after` minutes behind it become exactly `round_to`."""
+
+	round_to: time
+	before: int = 0
+	after: int = 0
+
+
+def as_time(value) -> time:
+	"""Frappe hands back Time fields as time, timedelta or text depending on where they come from."""
+	if isinstance(value, datetime):
+		return value.time()
+	if isinstance(value, time):
+		return value
+	if isinstance(value, timedelta):
+		return (datetime.min + value).time()
+	text = str(value).strip()
+	for fmt in ("%H:%M:%S.%f", "%H:%M:%S", "%H:%M"):
+		try:
+			return datetime.strptime(text, fmt).time()
+		except ValueError:
+			continue
+	raise ValueError(f"not a time of day: {value!r}")
+
+
+def snap_punch(when: datetime, rules) -> datetime:
+	"""Return the rounded punch time. Only punches inside a rule's window change; the first matching rule wins."""
+	for rule in rules:
+		for day in (0, -1, 1):  # also catches windows that cross midnight
+			target = datetime.combine(when.date() + timedelta(days=day), rule.round_to)
+			if target - timedelta(minutes=rule.before) <= when <= target + timedelta(minutes=rule.after):
+				return target
+	return when
 
 
 def _to_int(value) -> int | None:

@@ -7,6 +7,9 @@ app_license = "mit"
 
 required_apps = ["hrms"]
 
+after_install = "adms_bridge.install.ensure_custom_fields"
+after_migrate = "adms_bridge.install.ensure_custom_fields"
+
 # Runs before routing, so /iclock/* can be answered at the site root,
 # which is the fixed path ZKTeco ADMS firmware calls.
 before_request = ["adms_bridge.adms.handler.before_request"]

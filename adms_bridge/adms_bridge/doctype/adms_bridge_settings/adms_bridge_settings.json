@@ -24,6 +24,8 @@
   "log_type_mode",
   "ignore_repeat_seconds",
   "time_offset_minutes",
+  "round_section",
+  "round_rules",
   "diagnostics_section",
   "trans_flag_style",
   "debug_log_raw",
@@ -87,6 +89,18 @@
    "label": "Time Offset (Minutes)",
    "default": "0",
    "description": "Added to the device time before saving. Use only if the device clock differs from the site time zone."
+  },
+  {
+   "fieldname": "round_section",
+   "fieldtype": "Section Break",
+   "label": "Round Punch Times"
+  },
+  {
+   "fieldname": "round_rules",
+   "fieldtype": "Table",
+   "label": "Rounding Rules",
+   "options": "ADMS Bridge Round Rule",
+   "description": "Only punches that fall inside a rule's window are changed; every other punch is stored exactly as punched. Example: Round To 08:00 with Minutes Before 15 turns punches from 7:45 to 8:00 into 8:00. The real punch time is kept in Employee Checkin > Original Punch Time. If windows overlap, the first row wins."
   },
   {
    "fieldname": "diagnostics_section",

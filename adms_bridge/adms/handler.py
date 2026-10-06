@@ -131,6 +131,7 @@ def _receive_attlog(request, settings, device, sn, label):
 			repeat_seconds=cint(settings.ignore_repeat_seconds),
 			offset_minutes=cint(settings.time_offset_minutes),
 			import_from=settings.import_from,
+			round_rules=_round_rules(settings),
 		)
 	finally:
 		frappe.set_user(previous_user)
@@ -154,11 +155,20 @@ def _receive_attlog(request, settings, device, sn, label):
 		details.append("Lines that could not be read:\n" + "\n".join(bad_lines[:20]))
 	_log(
 		"Warning" if problems else "Info",
-		f"{len(punches)} punches: {summary['created']} created, {summary['repeat']} already recorded, "
+		f"{len(punches)} punches: {summary['created']} created ({summary['rounded']} rounded), {summary['repeat']} already recorded, "
 		f"{summary['too_old']} before start date, {summary['rejected']} rejected, {len(unmatched)} unmatched",
 		sn,
 		"\n".join(details),
 	)
+
+
+def _round_rules(settings):
+	rules = []
+	for row in settings.get("round_rules") or []:
+		before, after = cint(row.minutes_before), cint(row.minutes_after)
+		if cint(row.enabled) and row.round_to is not None and (before or after):
+			rules.append(protocol.RoundRule(protocol.as_time(row.round_to), before, after))
+	return rules
 
 
 def _find_device(settings, sn):

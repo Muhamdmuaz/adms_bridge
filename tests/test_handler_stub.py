@@ -38,6 +38,7 @@ class FakeDB:
 	def rollback(self, **kw): self.rollbacks += 1
 	def savepoint(self, name): pass
 	def delete(self, *a, **k): pass
+	def has_column(self, doctype, column): return True
 	def get_single_value(self, *a): return 7
 
 	def get_value(self, doctype, name, field):
@@ -66,7 +67,7 @@ def env(monkeypatch):
 	db.device_rows = [device]
 	settings = Row(
 		enabled=1, log_type_mode="Leave blank (Shift Type decides)", ignore_repeat_seconds=120,
-		time_offset_minutes=0, debug_log_raw=0, import_from=None, trans_flag_style="Text", advance_shift_sync=1, devices=[device],
+		time_offset_minutes=0, debug_log_raw=0, import_from=None, trans_flag_style="Text", advance_shift_sync=1, round_rules=[], devices=[device],
 	)
 	settings.get = lambda k, d=None: getattr(settings, k, d)
 
@@ -84,7 +85,7 @@ def env(monkeypatch):
 		assert doctype == "Employee Checkin"
 		who = set(filters["employee"][1])
 		lo, hi = filters["time"][1]
-		return [Row(employee=c["employee"], time=c["time"]) for c in db.checkins if c["employee"] in who and lo <= c["time"] <= hi]
+		return [Row(employee=c["employee"], time=c["time"], adms_raw_time=c.get("adms_raw_time")) for c in db.checkins if c["employee"] in who and lo <= c["time"] <= hi]
 
 	fake = types.ModuleType("frappe")
 	fake.local = types.SimpleNamespace(request=None)
@@ -251,3 +252,46 @@ def test_switch_off_leaves_shift_types_alone(env):
 def test_punch_upload_also_counts_as_alive(env):
 	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=5", "7\t2026-10-05 08:59:00\t255\t15\n")
 	assert env.db.shift_sync["Day"] == datetime(2026, 10, 5, 9, 0, 0)
+
+
+def _rule(round_to="08:00:00", before=15, after=0, enabled=1):
+	return Row(enabled=enabled, round_to=round_to, minutes_before=before, minutes_after=after)
+
+
+def test_only_punches_near_a_rule_time_are_rounded_and_the_real_time_is_kept(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15)]
+	body = "7\t2026-10-05 07:50:10\t255\t15\n8\t2026-10-05 09:30:00\t255\t15\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	by_employee = {c["employee"]: c for c in env.db.checkins}
+	assert by_employee["EMP-0001"]["time"] == datetime(2026, 10, 5, 8, 0, 0)
+	assert by_employee["EMP-0001"]["adms_raw_time"] == datetime(2026, 10, 5, 7, 50, 10)
+	assert by_employee["EMP-0002"]["time"] == datetime(2026, 10, 5, 9, 30, 0)  # not near any rule: untouched
+	assert "1 rounded" in env.db.logs[-1]["summary"]
+
+
+def test_a_resent_rounded_punch_is_not_duplicated(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15)]
+	body = "7\t2026-10-05 07:50:10\t255\t15\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)  # machine retries the same punch
+	assert len(env.db.checkins) == 1
+
+
+def test_two_touches_that_round_to_the_same_time_make_one_checkin(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15)]
+	body = "7\t2026-10-05 07:50:00\t255\t15\n7\t2026-10-05 07:56:00\t255\t15\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	assert [c["time"] for c in env.db.checkins] == [datetime(2026, 10, 5, 8, 0, 0)]
+	assert "1 already recorded" in env.db.logs[-1]["summary"]
+
+
+def test_disabled_or_empty_rules_change_nothing(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15, enabled=0), _rule("08:00:00", before=0, after=0)]
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "7\t2026-10-05 07:50:10\t255\t15\n")
+	assert env.db.checkins[0]["time"] == datetime(2026, 10, 5, 7, 50, 10)
+
+
+def test_timedelta_valued_time_field_from_a_real_site_works(env):
+	env.settings.round_rules = [_rule(timedelta(hours=17), before=0, after=30)]
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "7\t2026-10-05 17:20:00\t255\t15\n")
+	assert env.db.checkins[0]["time"] == datetime(2026, 10, 5, 17, 0, 0)
