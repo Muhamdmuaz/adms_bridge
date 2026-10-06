@@ -26,6 +26,15 @@
    "description": "For you, e.g. Morning start"
   },
   {
+   "fieldname": "shift_type",
+   "fieldtype": "Link",
+   "label": "Shift Type",
+   "options": "Shift Type",
+   "reqd": 1,
+   "in_list_view": 1,
+   "description": "Only employees on this shift (Shift Assignment or Default Shift) are rounded."
+  },
+  {
    "fieldname": "round_to",
    "fieldtype": "Time",
    "label": "Round To",
@@ -58,6 +67,7 @@
  ],
  "field_order": [
   "label",
+  "shift_type",
   "round_to",
   "minutes_before",
   "minutes_after",

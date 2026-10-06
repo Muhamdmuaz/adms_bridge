@@ -67,34 +67,66 @@ def _t(h, m, d=2):
 	return datetime(2026, 10, d, h, m)
 
 
+def _day(*a, **k):
+	return protocol.RoundRule(*a, shift_type="Day", **k)
+
+
 def test_early_punch_is_pulled_up_to_the_start_time_but_other_punches_are_untouched():
-	rules = [protocol.RoundRule(time(8, 0), before=15, after=0)]
-	assert protocol.snap_punch(_t(7, 50), rules) == _t(8, 0)
-	assert protocol.snap_punch(_t(7, 45), rules) == _t(8, 0)  # edge of the window counts
-	assert protocol.snap_punch(_t(7, 44), rules) == _t(7, 44)  # too early: left alone
-	assert protocol.snap_punch(_t(8, 1), rules) == _t(8, 1)  # late arrival keeps its real time
-	assert protocol.snap_punch(_t(13, 30), rules) == _t(13, 30)  # unrelated time: never touched
+	rules = [_day(time(8, 0), before=15)]
+	on_day = lambda when: "Day"
+	assert protocol.snap_punch(_t(7, 50), rules, on_day) == _t(8, 0)
+	assert protocol.snap_punch(_t(7, 45), rules, on_day) == _t(8, 0)  # edge of the window counts
+	assert protocol.snap_punch(_t(7, 44), rules, on_day) == _t(7, 44)  # too early: left alone
+	assert protocol.snap_punch(_t(8, 1), rules, on_day) == _t(8, 1)  # late arrival keeps its real time
+	assert protocol.snap_punch(_t(13, 30), rules, on_day) == _t(13, 30)  # unrelated time: never touched
+
+
+def test_a_rule_only_applies_to_its_own_shift_type():
+	rules = [_day(time(8, 0), before=15)]
+	assert protocol.snap_punch(_t(7, 50), rules, lambda when: "Night") == _t(7, 50)
+	assert protocol.snap_punch(_t(7, 50), rules, lambda when: None) == _t(7, 50)  # not on any shift
+	assert protocol.snap_punch(_t(7, 50), rules) == _t(7, 50)  # no way to find the shift: do nothing
+	assert protocol.snap_punch(_t(7, 50), [protocol.RoundRule(time(8, 0), before=15)], lambda w: "Day") == _t(7, 50)  # rule without shift
+
+
+def test_the_shift_is_looked_up_only_for_punches_inside_a_window_and_only_once():
+	calls = []
+
+	def shift_of(when):
+		calls.append(when)
+		return "Day"
+
+	rules = [_day(time(8, 0), before=15), _day(time(8, 0), before=0, after=5)]
+	protocol.snap_punch(_t(13, 30), rules, shift_of)
+	assert calls == []  # nowhere near a window: no lookup at all
+	protocol.snap_punch(_t(7, 50), rules, shift_of)
+	assert len(calls) == 1
 
 
 def test_grace_after_the_time_and_late_out_rule():
-	rules = [protocol.RoundRule(time(8, 0), before=0, after=5), protocol.RoundRule(time(17, 0), before=0, after=30)]
-	assert protocol.snap_punch(_t(8, 4), rules) == _t(8, 0)
-	assert protocol.snap_punch(_t(8, 6), rules) == _t(8, 6)
-	assert protocol.snap_punch(_t(17, 20), rules) == _t(17, 0)
-	assert protocol.snap_punch(_t(17, 31), rules) == _t(17, 31)
-	assert protocol.snap_punch(_t(16, 55), rules) == _t(16, 55)  # leaving early is not rounded by this rule
+	rules = [_day(time(8, 0), before=0, after=5), _day(time(17, 0), before=0, after=30)]
+	on_day = lambda when: "Day"
+	assert protocol.snap_punch(_t(8, 4), rules, on_day) == _t(8, 0)
+	assert protocol.snap_punch(_t(8, 6), rules, on_day) == _t(8, 6)
+	assert protocol.snap_punch(_t(17, 20), rules, on_day) == _t(17, 0)
+	assert protocol.snap_punch(_t(17, 31), rules, on_day) == _t(17, 31)
+	assert protocol.snap_punch(_t(16, 55), rules, on_day) == _t(16, 55)  # leaving early is not rounded by this rule
 
 
-def test_window_crossing_midnight_and_first_rule_wins():
-	rules = [protocol.RoundRule(time(0, 0), before=10, after=10)]
-	assert protocol.snap_punch(_t(23, 55), rules) == datetime(2026, 10, 3, 0, 0)
-	assert protocol.snap_punch(_t(0, 7), rules) == _t(0, 0)
-	overlapping = [protocol.RoundRule(time(8, 0), 20, 0), protocol.RoundRule(time(8, 10), 20, 0)]
-	assert protocol.snap_punch(_t(7, 55), overlapping) == _t(8, 0)
+def test_window_crossing_midnight_and_first_matching_rule_wins():
+	night = lambda when: "Night"
+	rules = [protocol.RoundRule(time(0, 0), before=10, after=10, shift_type="Night")]
+	assert protocol.snap_punch(_t(23, 55), rules, night) == datetime(2026, 10, 3, 0, 0)
+	assert protocol.snap_punch(_t(0, 7), rules, night) == _t(0, 0)
+	overlapping = [_day(time(8, 0), 20, 0), _day(time(8, 10), 20, 0)]
+	assert protocol.snap_punch(_t(7, 55), overlapping, lambda w: "Day") == _t(8, 0)
+	# first rule is for another shift: the second one still applies
+	mixed = [protocol.RoundRule(time(8, 0), 20, 0, "Night"), _day(time(8, 10), 20, 0)]
+	assert protocol.snap_punch(_t(7, 55), mixed, lambda w: "Day") == _t(8, 10)
 
 
 def test_no_rules_means_no_change():
-	assert protocol.snap_punch(_t(7, 50), []) == _t(7, 50)
+	assert protocol.snap_punch(_t(7, 50), [], lambda w: "Day") == _t(7, 50)
 
 
 def test_time_values_from_frappe_in_every_shape():

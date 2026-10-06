@@ -100,7 +100,7 @@
    "fieldtype": "Table",
    "label": "Rounding Rules",
    "options": "ADMS Bridge Round Rule",
-   "description": "Only punches that fall inside a rule's window are changed; every other punch is stored exactly as punched. Example: Round To 08:00 with Minutes Before 15 turns punches from 7:45 to 8:00 into 8:00. The real punch time is kept in Employee Checkin > Original Punch Time. If windows overlap, the first row wins."
+   "description": "Each row belongs to one Shift Type. A punch is changed only if it is inside the row's window AND the employee is on that Shift Type; every other punch is stored exactly as punched. Example: Shift Type Day, Round To 08:00, Minutes Before 15 turns Day-shift punches from 7:45 to 8:00 into 8:00. The real punch time is kept in Employee Checkin > Original Punch Time. If windows overlap, the first row wins."
   },
   {
    "fieldname": "diagnostics_section",

@@ -35,11 +35,13 @@ class Punch:
 
 @dataclass(frozen=True)
 class RoundRule:
-	"""Punches from `before` minutes ahead of `round_to` up to `after` minutes behind it become exactly `round_to`."""
+	"""Punches of employees on `shift_type`, from `before` minutes ahead of `round_to` up to `after` minutes
+	behind it, become exactly `round_to`."""
 
 	round_to: time
 	before: int = 0
 	after: int = 0
+	shift_type: str = ""
 
 
 def as_time(value) -> time:
@@ -59,13 +61,27 @@ def as_time(value) -> time:
 	raise ValueError(f"not a time of day: {value!r}")
 
 
-def snap_punch(when: datetime, rules) -> datetime:
-	"""Return the rounded punch time. Only punches inside a rule's window change; the first matching rule wins."""
+_UNKNOWN = object()
+
+
+def snap_punch(when: datetime, rules, shift_of=None) -> datetime:
+	"""Return the rounded punch time. Only punches that fall inside a rule's window AND belong to the rule's
+	shift change; the first matching rule wins.
+
+	`shift_of(when)` returns the name of the shift the punch belongs to for this employee. It is only called
+	when a punch is inside some rule's window, and at most once, because looking a shift up costs queries.
+	"""
+	shift = _UNKNOWN
 	for rule in rules:
 		for day in (0, -1, 1):  # also catches windows that cross midnight
 			target = datetime.combine(when.date() + timedelta(days=day), rule.round_to)
-			if target - timedelta(minutes=rule.before) <= when <= target + timedelta(minutes=rule.after):
+			if not (target - timedelta(minutes=rule.before) <= when <= target + timedelta(minutes=rule.after)):
+				continue
+			if shift is _UNKNOWN:
+				shift = shift_of(when) if shift_of else None
+			if rule.shift_type and shift == rule.shift_type:
 				return target
+			break  # window hit, wrong shift: try the next rule
 	return when
 
 

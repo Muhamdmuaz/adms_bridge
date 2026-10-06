@@ -111,6 +111,15 @@ def env(monkeypatch):
 	for name in [m for m in sys.modules if m.startswith("adms_bridge.adms.") and m != "adms_bridge.adms.protocol"]:
 		monkeypatch.delitem(sys.modules, name)
 	handler = importlib.import_module("adms_bridge.adms.handler")
+	checkins_module = importlib.import_module("adms_bridge.adms.checkins")
+	shifts = {"EMP-0001": "Day", "EMP-0002": "Night"}
+	lookups = []
+
+	def fake_shift_lookup(employee, when):
+		lookups.append((employee, when))
+		return shifts.get(employee)
+
+	checkins_module._shift_type_of = fake_shift_lookup
 
 	def call(method, path_qs, body=""):
 		path, _, query = path_qs.partition("?")
@@ -121,7 +130,7 @@ def env(monkeypatch):
 		resp = caught.value.response
 		return resp.status_code, resp.get_data(as_text=True)
 
-	return types.SimpleNamespace(call=call, db=db, settings=settings, fake=fake, device=device, handler=handler, clock=clock)
+	return types.SimpleNamespace(call=call, db=db, settings=settings, fake=fake, device=device, handler=handler, clock=clock, shifts=shifts, lookups=lookups)
 
 
 def test_other_urls_are_left_alone(env):
@@ -254,19 +263,49 @@ def test_punch_upload_also_counts_as_alive(env):
 	assert env.db.shift_sync["Day"] == datetime(2026, 10, 5, 9, 0, 0)
 
 
-def _rule(round_to="08:00:00", before=15, after=0, enabled=1):
-	return Row(enabled=enabled, round_to=round_to, minutes_before=before, minutes_after=after)
+def _rule(round_to="08:00:00", before=15, after=0, enabled=1, shift_type="Day"):
+	return Row(enabled=enabled, round_to=round_to, minutes_before=before, minutes_after=after, shift_type=shift_type)
 
 
 def test_only_punches_near_a_rule_time_are_rounded_and_the_real_time_is_kept(env):
 	env.settings.round_rules = [_rule("08:00:00", before=15)]
-	body = "7\t2026-10-05 07:50:10\t255\t15\n8\t2026-10-05 09:30:00\t255\t15\n"
+	body = "7\t2026-10-05 07:50:10\t255\t15\n7\t2026-10-05 09:30:00\t255\t15\n"
 	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
-	by_employee = {c["employee"]: c for c in env.db.checkins}
-	assert by_employee["EMP-0001"]["time"] == datetime(2026, 10, 5, 8, 0, 0)
-	assert by_employee["EMP-0001"]["adms_raw_time"] == datetime(2026, 10, 5, 7, 50, 10)
-	assert by_employee["EMP-0002"]["time"] == datetime(2026, 10, 5, 9, 30, 0)  # not near any rule: untouched
+	by_raw = {c["adms_raw_time"]: c for c in env.db.checkins}
+	assert by_raw[datetime(2026, 10, 5, 7, 50, 10)]["time"] == datetime(2026, 10, 5, 8, 0, 0)
+	assert by_raw[datetime(2026, 10, 5, 9, 30, 0)]["time"] == datetime(2026, 10, 5, 9, 30, 0)  # not near any rule: untouched
 	assert "1 rounded" in env.db.logs[-1]["summary"]
+
+
+def test_rounding_follows_the_employees_shift_type(env):
+	"""Same clock time, two people: the Day-shift rule rounds only the Day-shift employee."""
+	env.settings.round_rules = [_rule("08:00:00", before=15, shift_type="Day")]
+	body = "7\t2026-10-05 07:50:00\t255\t15\n8\t2026-10-05 07:50:00\t255\t15\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	by_employee = {c["employee"]: c["time"] for c in env.db.checkins}
+	assert by_employee == {"EMP-0001": datetime(2026, 10, 5, 8, 0, 0), "EMP-0002": datetime(2026, 10, 5, 7, 50, 0)}
+
+
+def test_employee_without_a_shift_is_never_rounded(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15)]
+	env.shifts.clear()
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "7\t2026-10-05 07:50:00\t255\t15\n")
+	assert env.db.checkins[0]["time"] == datetime(2026, 10, 5, 7, 50, 0)
+
+
+def test_rule_without_a_shift_type_applies_to_nobody(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15, shift_type="")]
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "7\t2026-10-05 07:50:00\t255\t15\n")
+	assert env.db.checkins[0]["time"] == datetime(2026, 10, 5, 7, 50, 0) and env.lookups == []
+
+
+def test_shift_lookup_happens_only_for_punches_near_a_rule(env):
+	env.settings.round_rules = [_rule("08:00:00", before=15)]
+	body = "".join(f"7\t2026-10-05 {10 + i // 6:02d}:{(i % 6) * 10:02d}:00\t255\t15\n" for i in range(30))
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	assert len(env.db.checkins) == 30 and env.lookups == []
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=2", "7\t2026-10-06 07:50:00\t255\t15\n")
+	assert len(env.lookups) == 1
 
 
 def test_a_resent_rounded_punch_is_not_duplicated(env):

@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.4.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 36 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding).
+> **Status: v0.5.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 42 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -78,12 +78,15 @@ Check without the machine: `curl -i "https://yoursite.frappe.cloud/iclock/getreq
   HRMS has its own *Automatically update Last Sync of Checkin* switch, which simply moves the time to the end of each shift whether or not the machine was online:
   a day with the machine offline would then be marked Absent for everyone. Use that switch **instead of** this feature only if you prefer simplicity
   (and then untick *Keep Shift Type Sync Time Current*); never both.
-- **Rounding only where you ask for it.** In *ADMS Bridge Settings > Round Punch Times* add a row per time you care about:
-  *Round To* = 08:00, *Minutes Before* = 15 turns punches from 7:45 to 8:00 into exactly 8:00 (arriving early); *Minutes After* = 5 pulls 8:00 to 8:05 back to 8:00 (grace);
-  *Round To* = 17:00 with *Minutes After* = 30 stops late leavers from collecting extra time (do not use this if you pay overtime from the time card).
-  Punches outside every window are stored exactly as punched, so a 9:30 punch or an 8:20 late arrival is never touched. Rows work on clock time, first matching row wins,
-  windows may cross midnight (night shifts), and each window is limited to 180 minutes. The real punch time is always kept in *Employee Checkin > Original Punch Time*,
-  and a re-sent punch is recognised by it, so rounding never causes duplicates. Two touches that round to the same time count once.
+- **Rounding only where you ask for it, and only for the shift you name.** In *ADMS Bridge Settings > Round Punch Times* add a row per rule.
+  Every row has a **Shift Type**: a punch is changed only if it falls inside the row's window **and** the employee is on that Shift Type
+  (Shift Assignment or Default Shift, found the same way HRMS does it). Examples for Shift Type *Day*: *Round To* 08:00 with *Minutes Before* 15
+  turns punches from 7:45 to 8:00 into exactly 8:00 (arriving early); *Minutes After* 5 pulls 8:00 to 8:05 back to 8:00 (grace); *Round To* 17:00 with
+  *Minutes After* 30 stops late leavers from collecting extra time (do not use this if you pay overtime from the time card).
+  Everything else is stored exactly as punched: a 9:30 punch, an 8:20 late arrival, and anyone on a shift that has no row. A row without a Shift Type applies to nobody.
+  Rows work on clock time, the first matching row wins, windows may cross midnight (night shifts) and are limited to 180 minutes.
+  The real punch time is always kept in *Employee Checkin > Original Punch Time*, and a re-sent punch is recognised by it, so rounding never causes duplicates.
+  Two touches that round to the same time count once. The shift is only looked up for punches that are inside some row's window, so ordinary punches cost nothing extra.
 - Break handling is not part of this app: use whatever your Shift Type provides (for example an unpaid-break setting) and it keeps working on the rounded times.
 - IN/OUT is left blank by default so the Shift Type's *Alternating* setting decides; or choose *From device status*
   (0/4 = IN, 1/5 = OUT) together with *Strictly based on Log Type*.

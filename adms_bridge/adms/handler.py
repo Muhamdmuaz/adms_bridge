@@ -166,8 +166,9 @@ def _round_rules(settings):
 	rules = []
 	for row in settings.get("round_rules") or []:
 		before, after = cint(row.minutes_before), cint(row.minutes_after)
-		if cint(row.enabled) and row.round_to is not None and (before or after):
-			rules.append(protocol.RoundRule(protocol.as_time(row.round_to), before, after))
+		# A rule without a Shift Type applies to nobody: rounding is only ever done for a named shift.
+		if cint(row.enabled) and row.shift_type and row.round_to is not None and (before or after):
+			rules.append(protocol.RoundRule(protocol.as_time(row.round_to), before, after, row.shift_type))
 	return rules
 
 

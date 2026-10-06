@@ -40,6 +40,14 @@ def _existing_checkins(employees, first, last, reach: int, with_raw: bool) -> di
 	return found
 
 
+def _shift_type_of(employee: str, when) -> str | None:
+	"""Name of the Shift Type this employee's punch belongs to (HRMS's own rule, incl. Default Shift)."""
+	from hrms.hr.doctype.shift_assignment.shift_assignment import get_actual_start_end_datetime_of_shift
+
+	timings = get_actual_start_end_datetime_of_shift(employee, when, True)
+	return timings.shift_type.name if timings else None
+
+
 def import_punches(
 	punches,
 	*,
@@ -53,8 +61,8 @@ def import_punches(
 	"""Create one Employee Checkin per new punch. Safe to run twice on the same punches.
 
 	- Punches before `import_from` are skipped (a new device re-sends its whole history).
-	- Punches that fall inside a rounding rule's window are stored at the rule's exact time; the real
-	  punch time is kept in `adms_raw_time`. Every other punch is stored untouched.
+	- Punches that fall inside a rounding rule's window, for an employee on that rule's Shift Type, are stored
+	  at the rule's exact time; the real punch time is kept in `adms_raw_time`. Every other punch is untouched.
 	- A punch within `repeat_seconds` of an existing check-in of the same employee is skipped
 	  (compared on the real punch times, so a re-sent punch is recognised even after rounding).
 	- Only HRMS validation errors (inactive employee, ...) are absorbed and reported. Anything else
@@ -77,7 +85,7 @@ def import_punches(
 		if not employee:
 			summary["unmatched"].append(f"ID {punch.pin} at {raw}")
 			continue
-		ready.append((punch, employee, raw, snap_punch(raw, round_rules)))
+		ready.append((punch, employee, raw, snap_punch(raw, round_rules, lambda t, e=employee: _shift_type_of(e, t))))
 	if not ready:
 		return summary
 
