@@ -1,0 +1,116 @@
+{
+ "creation": "2026-10-31 12:00:00.000000",
+ "modified": "2026-10-31 12:00:00.000000",
+ "modified_by": "Administrator",
+ "owner": "Administrator",
+ "docstatus": 0,
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "module": "ADMS Bridge",
+ "custom": 0,
+ "links": [],
+ "states": [],
+ "sort_field": "punch_time",
+ "sort_order": "DESC",
+ "name": "ADMS Bridge Forward Queue",
+ "autoname": "hash",
+ "in_create": 1,
+ "title_field": "pin",
+ "field_order": [
+  "status",
+  "target_site",
+  "device_sn",
+  "device_name",
+  "column_break_1",
+  "pin",
+  "punch_time",
+  "device_status",
+  "employee",
+  "remote_checkin",
+  "attempts",
+  "last_error"
+ ],
+ "fields": [
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Pending\nSent\nUnmatched\nFailed",
+   "default": "Pending",
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "target_site",
+   "fieldtype": "Data",
+   "label": "Target Site",
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "device_sn",
+   "fieldtype": "Data",
+   "label": "Device Serial",
+   "in_standard_filter": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "device_name",
+   "fieldtype": "Data",
+   "label": "Device Name"
+  },
+  {
+   "fieldname": "column_break_1",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "pin",
+   "fieldtype": "Data",
+   "label": "Machine User ID",
+   "in_list_view": 1,
+   "in_standard_filter": 1
+  },
+  {
+   "fieldname": "punch_time",
+   "fieldtype": "Datetime",
+   "label": "Punch Time",
+   "in_list_view": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "device_status",
+   "fieldtype": "Int",
+   "label": "Device Status Code"
+  },
+  {
+   "fieldname": "employee",
+   "fieldtype": "Data",
+   "label": "Employee (other site)",
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "remote_checkin",
+   "fieldtype": "Data",
+   "label": "Employee Checkin (other site)"
+  },
+  {
+   "fieldname": "attempts",
+   "fieldtype": "Int",
+   "label": "Attempts"
+  },
+  {
+   "fieldname": "last_error",
+   "fieldtype": "Small Text",
+   "label": "Last Error"
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "delete": 1,
+   "report": 1,
+   "export": 1
+  }
+ ]
+}

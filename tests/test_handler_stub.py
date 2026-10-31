@@ -31,6 +31,7 @@ class FakeDB:
 	def __init__(self):
 		self.checkins, self.logs, self.commits, self.rollbacks, self.queries = [], [], 0, 0, 0
 		self.device_rows = []
+		self.queue = []
 		self.shift_sync = {"Day": None, "Night": None}  # Shift Types with auto attendance
 		self.shift_updates = 0
 
@@ -46,7 +47,10 @@ class FakeDB:
 		row = next(r for r in self.device_rows if r.name == name)
 		return tuple(getattr(row, f, None) for f in field) if isinstance(field, list) else getattr(row, field, None)
 
-	def set_value(self, doctype, name, field, value, update_modified=True):
+	def set_value(self, doctype, name, field, value=None, update_modified=True):
+		if doctype == "ADMS Bridge Forward Queue":
+			next(q for q in self.queue if q["name"] == name).update(field)
+			return
 		if doctype == "Shift Type":
 			assert name == {"enable_auto_attendance": 1} and field == "last_sync_of_checkin"
 			self.shift_updates += 1
@@ -73,13 +77,22 @@ def env(monkeypatch):
 
 	class Doc(types.SimpleNamespace):
 		def insert(self, **kw):
-			(db.logs if self.doctype == "ADMS Bridge Log" else db.checkins).append(dict(vars(self)))
+			target = {"ADMS Bridge Log": db.logs, "ADMS Bridge Forward Queue": db.queue}.get(self.doctype, db.checkins)
+			if self.doctype == "ADMS Bridge Forward Queue":
+				self.name = f"Q{len(db.queue) + 1}"
+			target.append(dict(vars(self)))
 			return self
 
-	def get_all(doctype, filters=None, fields=None, limit_page_length=None, pluck=None, parent_doctype=None):
+	def get_all(doctype, filters=None, fields=None, limit_page_length=None, pluck=None, parent_doctype=None, order_by=None):
 		db.queries += 1
 		if doctype == "ADMS Bridge Device":
-			return [r.last_seen for r in db.device_rows if r.enabled]
+			return [Row(last_seen=r.last_seen, forward_to_site=r.get("forward_to_site")) for r in db.device_rows if r.enabled]
+		if doctype == "ADMS Bridge Forward Queue" and "status" in filters:
+			wanted = filters["status"][1]
+			return [Row(**q) for q in sorted(db.queue, key=lambda q: q["punch_time"]) if q["status"] in wanted]
+		if doctype == "ADMS Bridge Forward Queue":
+			lo, hi = filters["punch_time"][1]
+			return [Row(pin=q["pin"], punch_time=q["punch_time"]) for q in db.queue if q["device_sn"] == filters["device_sn"] and lo <= q["punch_time"] <= hi]
 		if doctype == "Employee":
 			return [Row(name="EMP-0001", attendance_device_id="007"), Row(name="EMP-0002", attendance_device_id="8")]
 		assert doctype == "Employee Checkin"
@@ -96,6 +109,9 @@ def env(monkeypatch):
 	fake.clear_document_cache = lambda *a: None
 	fake.get_doc = lambda d: Doc(**d)
 	fake.get_all = get_all
+	fake.enqueued = []
+	fake.enqueue = lambda method, **kw: fake.enqueued.append(method)
+	fake.get_traceback = lambda: "tb"
 	fake.ValidationError = type("ValidationError", (Exception,), {})
 	utils = types.ModuleType("frappe.utils")
 	utils.add_days = lambda d, n: d + timedelta(days=n)
@@ -110,6 +126,9 @@ def env(monkeypatch):
 	monkeypatch.setitem(sys.modules, "frappe.utils", utils)
 	for name in [m for m in sys.modules if m.startswith("adms_bridge.adms.") and m != "adms_bridge.adms.protocol"]:
 		monkeypatch.delitem(sys.modules, name)
+		package = sys.modules.get("adms_bridge.adms")
+		if package is not None and hasattr(package, name.rsplit(".", 1)[1]):
+			monkeypatch.delattr(package, name.rsplit(".", 1)[1])  # `from adms_bridge.adms import x` must see the fresh module
 	handler = importlib.import_module("adms_bridge.adms.handler")
 	checkins_module = importlib.import_module("adms_bridge.adms.checkins")
 	shifts = {"EMP-0001": "Day", "EMP-0002": "Night"}
@@ -334,3 +353,136 @@ def test_timedelta_valued_time_field_from_a_real_site_works(env):
 	env.settings.round_rules = [_rule(timedelta(hours=17), before=0, after=30)]
 	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "7\t2026-10-05 17:20:00\t255\t15\n")
 	assert env.db.checkins[0]["time"] == datetime(2026, 10, 5, 17, 0, 0)
+
+
+# ---- forwarding a machine's punches to another site ----
+
+def _forwarding(env):
+	env.device.forward_to_site = "https://cwc.example.com"
+	env.device.forward_api_key = "k"
+	return env
+
+
+def test_forwarding_device_queues_punches_instead_of_creating_checkins(env):
+	_forwarding(env)
+	body = "1001\t2026-10-05 08:01:00\t0\t1\n1002\t2026-10-05 08:03:00\t0\t1\n"
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=77", body) == (200, "OK\n")
+	assert env.db.checkins == []
+	assert [(q["pin"], q["punch_time"], q["status"], q["target_site"]) for q in env.db.queue] == [
+		("1001", datetime(2026, 10, 5, 8, 1), "Pending", "https://cwc.example.com"),
+		("1002", datetime(2026, 10, 5, 8, 3), "Pending", "https://cwc.example.com"),
+	]
+	assert env.fake.enqueued == ["adms_bridge.adms.forward.process_queue"]
+	assert env.device.last_stamp == "77"
+	assert env.db.commits >= 1
+
+
+def test_forwarded_punches_are_queued_once_even_if_resent(env):
+	_forwarding(env)
+	body = "01001\t2026-10-05 08:01:00\t0\t1\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	assert len(env.db.queue) == 1 and env.db.queue[0]["pin"] == "1001"
+	assert env.fake.enqueued == ["adms_bridge.adms.forward.process_queue"]  # nothing new the second time
+
+
+def test_forwarding_respects_start_date_and_offset(env):
+	_forwarding(env)
+	env.settings.import_from = datetime(2026, 10, 5, 0, 0)
+	env.settings.time_offset_minutes = 60
+	body = "5\t2026-10-04 22:00:00\t0\t1\n5\t2026-10-05 08:00:00\t0\t1\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	assert [q["punch_time"] for q in env.db.queue] == [datetime(2026, 10, 5, 9, 0)]
+
+
+def test_forwarding_machine_does_not_hold_this_sites_attendance(env):
+	from types import SimpleNamespace as NS
+	other = Row(name="row2", serial_number="SN-2", device_name="factory", enabled=1, last_stamp=None,
+		last_seen=None, last_handshake=None, forward_to_site="https://cwc.example.com")
+	env.db.device_rows.append(other)
+	env.settings.devices.append(other)
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert env.db.shift_sync["Day"] == env.clock.now  # the silent factory machine is ignored
+
+
+class FakeRemote:
+	"""Stands in for the other site's REST API."""
+	employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
+	down = False
+
+	def __init__(self, device):
+		self.created = FakeRemote.created
+		if FakeRemote.down:
+			raise ConnectionError("site unreachable")
+
+	def employees_by_pin(self):
+		return dict(FakeRemote.employees)
+
+	def existing_checkins(self, employees, first, last):
+		out = {}
+		for emp, t in self.created:
+			if emp in employees and first <= t <= last:
+				out.setdefault(emp, []).append(t)
+		return out
+
+	def create_checkin(self, employee, when, device_id):
+		if employee == "HR-EMP-2" and FakeRemote.refuse_2:
+			raise FakeRemote.refused("Employee HR-EMP-2 is not active")
+		self.created.append((employee, when))
+		return f"CHK-{len(self.created)}"
+
+
+@pytest.fixture
+def remote(env):
+	forward = importlib.import_module("adms_bridge.adms.forward")
+	FakeRemote.created, FakeRemote.down, FakeRemote.refuse_2 = [], False, False
+	FakeRemote.employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
+	FakeRemote.refused = forward.RemoteRefused
+	forward.RemoteSite = FakeRemote
+	_forwarding(env)
+	return types.SimpleNamespace(forward=forward, created=FakeRemote.created, cls=FakeRemote)
+
+
+def _upload(env, body):
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+
+
+def test_queue_is_sent_to_the_other_site(env, remote):
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n2\t2026-10-05 08:02:00\t0\t1\n")
+	remote.forward.process_queue()
+	assert remote.created == [("HR-EMP-1", datetime(2026, 10, 5, 8, 1))]
+	q = {x["pin"]: x for x in env.db.queue}
+	assert q["1001"]["status"] == "Sent" and q["1001"]["remote_checkin"] == "CHK-1"
+	assert q["2"]["status"] == "Unmatched"
+	# the ID is added to the employee over there: the next run brings the punch in
+	remote.cls.employees["2"] = "HR-EMP-9"
+	remote.forward.process_queue()
+	assert remote.created[-1] == ("HR-EMP-9", datetime(2026, 10, 5, 8, 2)) and q["2"]["status"] == "Sent"
+	remote.forward.process_queue()
+	assert len(remote.created) == 2  # Sent rows are never sent again
+
+
+def test_punch_already_on_the_other_site_is_not_doubled(env, remote):
+	remote.created.append(("HR-EMP-1", datetime(2026, 10, 5, 8, 0, 30)))
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
+	assert len(remote.created) == 1 and env.db.queue[0]["status"] == "Sent"
+
+
+def test_site_down_keeps_punches_for_the_next_run(env, remote):
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.cls.down = True
+	remote.forward.process_queue()
+	assert env.db.queue[0]["status"] == "Failed" and remote.created == []
+	remote.cls.down = False
+	remote.forward.process_queue()
+	assert env.db.queue[0]["status"] == "Sent" and len(remote.created) == 1
+
+
+def test_one_refused_checkin_does_not_stop_the_others(env, remote):
+	remote.cls.refuse_2 = True
+	_upload(env, "1002\t2026-10-05 08:00:00\t0\t1\n1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
+	q = {x["pin"]: x for x in env.db.queue}
+	assert q["1002"]["status"] == "Failed" and "not active" in q["1002"]["last_error"]
+	assert q["1001"]["status"] == "Sent"

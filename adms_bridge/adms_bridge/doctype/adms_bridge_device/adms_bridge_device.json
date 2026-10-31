@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-10-02 12:00:00.000000",
+ "modified": "2026-10-31 12:00:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -20,7 +20,11 @@
   "enabled",
   "last_stamp",
   "last_seen",
-  "last_handshake"
+  "last_handshake",
+  "forward_section",
+  "forward_to_site",
+  "forward_api_key",
+  "forward_api_secret"
  ],
  "fields": [
   {
@@ -65,6 +69,31 @@
    "label": "Last Connected",
    "read_only": 1,
    "description": "When the machine last (re)connected. Shift Type sync time is held back for a few minutes after this."
+  },
+  {
+   "fieldname": "forward_section",
+   "fieldtype": "Section Break",
+   "label": "Forward to another site",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "forward_to_site",
+   "fieldtype": "Data",
+   "label": "Forward To Site",
+   "description": "Leave empty for this site. Set e.g. https://other-company.frappe.cloud and EVERY punch of this machine is sent there as an Employee Checkin instead of being saved here."
+  },
+  {
+   "fieldname": "forward_api_key",
+   "fieldtype": "Data",
+   "label": "API Key (other site)",
+   "depends_on": "forward_to_site",
+   "description": "API key of a user on the other site who may read Employee and create Employee Checkin."
+  },
+  {
+   "fieldname": "forward_api_secret",
+   "fieldtype": "Password",
+   "label": "API Secret (other site)",
+   "depends_on": "forward_to_site"
   }
  ],
  "istable": 1,

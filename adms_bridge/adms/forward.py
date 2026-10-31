@@ -1,0 +1,237 @@
+"""Forward a device's punches to ANOTHER Frappe/ERPNext site as Employee Checkins.
+
+Use case: one site owns the public /iclock endpoint, but a machine belongs to a different
+company that runs its own site (e.g. on a shared bench where this app cannot be installed).
+That machine's row in ADMS Bridge Settings > Devices gets a "Forward To Site" plus an API key;
+its punches are then NOT imported here. They are queued in "ADMS Bridge Forward Queue" (inside the
+same transaction that answers the machine, so nothing is lost) and pushed over the other site's REST API.
+
+- The other site's Employee.attendance_device_id decides who a punch belongs to (same 007 == 7 rule).
+- A punch whose ID matches nobody there stays queued as "Unmatched" and is retried for a few days,
+  so adding the ID to the Employee afterwards still brings the punch in.
+- A punch already present there (same employee, within "Ignore Repeat Punch Within") is not sent twice.
+"""
+import json
+
+import frappe
+from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
+
+from adms_bridge.adms.protocol import normalize_pin
+
+QUEUE = "ADMS Bridge Forward Queue"
+DEVICE = "ADMS Bridge Device"
+SETTINGS = "ADMS Bridge Settings"
+RETRY_DAYS = 7  # unmatched / failing punches are retried this long, then left as they are
+BATCH = 500
+TIMEOUT = 30
+
+
+def enqueue_punches(punches, *, device, offset_minutes, import_from=None) -> dict:
+	"""Store the punches for forwarding. Safe to run twice on the same punches."""
+	summary = {"queued": 0, "repeat": 0, "too_old": 0}
+	cutoff = get_datetime(import_from) if import_from else None
+	sn = device.serial_number
+	rows = []
+	for punch in sorted(punches, key=lambda p: p.time):
+		when = add_to_date(punch.time, minutes=offset_minutes or 0)
+		if cutoff and when < cutoff:
+			summary["too_old"] += 1
+			continue
+		rows.append((normalize_pin(punch.pin), when, punch.status))
+	if not rows:
+		return summary
+
+	times = [r[1] for r in rows]
+	known = {
+		(r.pin, get_datetime(r.punch_time))
+		for r in frappe.get_all(
+			QUEUE,
+			filters={"device_sn": sn, "punch_time": ["between", [min(times), max(times)]]},
+			fields=["pin", "punch_time"],
+			limit_page_length=0,
+		)
+	}
+	for pin, when, status in rows:
+		if (pin, when) in known:
+			summary["repeat"] += 1
+			continue
+		frappe.get_doc(
+			{
+				"doctype": QUEUE,
+				"device_sn": sn,
+				"device_name": device.device_name or sn,
+				"target_site": device.forward_to_site,
+				"pin": pin,
+				"punch_time": when,
+				"device_status": status,
+				"status": "Pending",
+			}
+		).insert(ignore_permissions=True)
+		known.add((pin, when))
+		summary["queued"] += 1
+	return summary
+
+
+def kick():
+	"""Send soon, in the background, once the current request has committed."""
+	frappe.enqueue(
+		"adms_bridge.adms.forward.process_queue",
+		queue="short",
+		enqueue_after_commit=True,
+		job_id="adms_bridge_forward",
+		deduplicate=True,
+	)
+
+
+def process_queue():
+	"""Scheduler / background job: push every waiting punch to its site."""
+	since = add_days(now_datetime(), -RETRY_DAYS)
+	waiting = frappe.get_all(
+		QUEUE,
+		filters={"status": ["in", ["Pending", "Unmatched", "Failed"]], "punch_time": [">=", since]},
+		fields=["name", "status", "device_sn", "device_name", "target_site", "pin", "punch_time", "attempts"],
+		order_by="punch_time asc",
+		limit_page_length=BATCH,
+	)
+	if not waiting:
+		return
+	settings = frappe.get_cached_doc(SETTINGS)
+	window = max(cint(settings.ignore_repeat_seconds), 0)
+	devices = {(r.serial_number or "").strip().lower(): r for r in settings.get("devices") or []}
+
+	by_device: dict[str, list] = {}
+	for row in waiting:
+		by_device.setdefault(row.device_sn, []).append(row)
+	for sn, rows in by_device.items():
+		device = devices.get((sn or "").strip().lower())
+		if device is None or not device.get("forward_to_site"):
+			continue  # forwarding was switched off for this machine: leave its rows alone
+		try:
+			_send_device_rows(device, rows, window)
+		except Exception as exc:  # the other site is down / key wrong: try again next run
+			frappe.db.rollback()
+			for row in rows:
+				_mark(row, "Failed", error=str(exc)[:1000])
+			_log("Warning", f"Forwarding to {device.forward_to_site} failed: {str(exc)[:80]}", sn, frappe.get_traceback())
+		frappe.db.commit()
+
+
+def _send_device_rows(device, rows, window):
+	client = RemoteSite(device)
+	employees = client.employees_by_pin()
+	sent = unmatched = repeat = failed = 0
+	ready = []
+	for row in rows:
+		employee = employees.get(normalize_pin(row.pin))
+		if not employee:
+			if row.get("status") != "Unmatched" or not row.get("attempts"):
+				unmatched += 1
+			_mark(row, "Unmatched", error=f"No Active employee on {device.forward_to_site} has Attendance Device ID {row.pin}")
+			continue
+		ready.append((row, employee, get_datetime(row.punch_time)))
+	if ready:
+		times = [t for _, _, t in ready]
+		existing = client.existing_checkins(
+			{e for _, e, _ in ready}, add_to_date(min(times), seconds=-window), add_to_date(max(times), seconds=window)
+		)
+		for row, employee, when in ready:
+			seen = existing.setdefault(employee, [])
+			if any(abs((when - t).total_seconds()) <= window for t in seen):
+				_mark(row, "Sent", error="Already on the other site")
+				repeat += 1
+				continue
+			try:
+				remote = client.create_checkin(employee, when, device.device_name or device.serial_number)
+			except RemoteRefused as exc:  # e.g. that employee was made inactive: report it, keep going
+				_mark(row, "Failed", employee=employee, error=str(exc)[:1000])
+				failed += 1
+				continue
+			seen.append(when)
+			_mark(row, "Sent", employee=employee, remote=remote)
+			frappe.db.commit()  # it now exists over there: never let a later error undo this mark
+			sent += 1
+	if sent or unmatched or failed:
+		_log(
+			"Warning" if (unmatched or failed) else "Info",
+			f"Forwarded to {device.forward_to_site}: {sent} sent, {repeat} already there, {unmatched} unmatched, {failed} refused",
+			device.serial_number,
+		)
+
+
+def _mark(row, status, *, employee=None, remote=None, error=None):
+	values = {"status": status, "attempts": cint(row.get("attempts")) + 1, "last_error": error or ""}
+	if employee:
+		values["employee"] = employee
+	if remote:
+		values["remote_checkin"] = remote
+	frappe.db.set_value(QUEUE, row.name, values, update_modified=False)
+
+
+def _log(kind, summary, sn="", details=""):
+	frappe.get_doc(
+		{"doctype": "ADMS Bridge Log", "kind": kind, "device_sn": sn, "summary": summary[:140], "details": details}
+	).insert(ignore_permissions=True)
+
+
+class RemoteRefused(Exception):
+	"""The other site rejected one check-in (validation), not the connection."""
+
+
+class RemoteSite:
+	"""The few REST calls we need on the other site, authenticated with an API key of a user that may
+	read Employee and create Employee Checkin."""
+
+	def __init__(self, device):
+		import requests
+
+		from frappe.utils.password import get_decrypted_password
+
+		self.base = (device.forward_to_site or "").strip().rstrip("/")
+		if not self.base.startswith("http"):
+			self.base = "https://" + self.base
+		secret = get_decrypted_password(DEVICE, device.name, "forward_api_secret", raise_exception=False)
+		self.session = requests.Session()
+		self.session.headers.update(
+			{"Authorization": f"token {(device.forward_api_key or '').strip()}:{(secret or '').strip()}", "Accept": "application/json"}
+		)
+
+	def _get(self, doctype, filters, fields):
+		resp = self.session.get(
+			f"{self.base}/api/resource/{doctype}",
+			params={"filters": json.dumps(filters), "fields": json.dumps(fields), "limit_page_length": 0},
+			timeout=TIMEOUT,
+		)
+		resp.raise_for_status()
+		return resp.json().get("data") or []
+
+	def employees_by_pin(self) -> dict[str, str]:
+		rows = self._get("Employee", [["status", "=", "Active"], ["attendance_device_id", "is", "set"]], ["name", "attendance_device_id"])
+		return {normalize_pin(r["attendance_device_id"]): r["name"] for r in rows if r.get("attendance_device_id")}
+
+	def existing_checkins(self, employees, first, last) -> dict[str, list]:
+		rows = self._get(
+			"Employee Checkin",
+			[["employee", "in", sorted(employees)], ["time", "between", [str(first), str(last)]]],
+			["employee", "time"],
+		)
+		found: dict[str, list] = {}
+		for r in rows:
+			found.setdefault(r["employee"], []).append(get_datetime(r["time"]))
+		return found
+
+	def create_checkin(self, employee, when, device_id) -> str:
+		resp = self.session.post(
+			f"{self.base}/api/resource/Employee Checkin",
+			json={"employee": employee, "time": when.strftime("%Y-%m-%d %H:%M:%S"), "device_id": device_id},
+			timeout=TIMEOUT,
+		)
+		if resp.status_code in (401, 403) or resp.status_code >= 500:
+			resp.raise_for_status()  # key or site problem: the whole run is retried later
+		if resp.status_code >= 400:
+			raise RemoteRefused(f"HTTP {resp.status_code} creating check-in for {employee} at {when}: {resp.text[:300]}")
+		return (resp.json().get("data") or {}).get("name") or ""
+
+
+def clear_old_queue():
+	"""Sent rows are only a receipt: keep them a while for checking, then drop them."""
+	frappe.db.delete(QUEUE, {"status": "Sent", "punch_time": ["<", add_days(now_datetime(), -60)]})

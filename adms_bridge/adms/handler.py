@@ -10,7 +10,7 @@ from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Response
 
-from adms_bridge.adms import protocol
+from adms_bridge.adms import forward, protocol
 from adms_bridge.adms.checkins import MAX_LISTED, import_punches
 
 PREFIX = "/iclock/"
@@ -90,14 +90,16 @@ def _touch_device(settings, device):
 
 
 def _advance_shift_sync():
-	"""Sync point = the oldest 'last heard from' among ALL enabled devices, so a silent device
+	"""Sync point = the oldest 'last heard from' among the enabled (non-forwarding) devices, so a silent device
 	(offline, or never connected) holds attendance back instead of marking its people absent."""
-	seen = frappe.get_all(
+	rows = frappe.get_all(
 		"ADMS Bridge Device",
 		filters={"parent": SETTINGS, "parenttype": SETTINGS, "enabled": 1},
-		pluck="last_seen",
+		fields=["last_seen", "forward_to_site"],
 		parent_doctype=SETTINGS,
 	)
+	# A machine whose punches go to another site says nothing about THIS site's attendance.
+	seen = [row.last_seen for row in rows if not (row.get("forward_to_site") or "").strip()]
 	if not seen or any(value is None for value in seen):
 		return
 	frappe.db.set_value(
@@ -121,6 +123,10 @@ def _is_attendance_upload(request) -> bool:
 def _receive_attlog(request, settings, device, sn, label):
 	punches, bad_lines = protocol.parse_attlog(request.get_data().decode("utf-8", "replace"))
 
+	if (device.get("forward_to_site") or "").strip():
+		_queue_for_forwarding(request, settings, device, sn, punches, bad_lines)
+		return
+
 	previous_user = frappe.session.user
 	frappe.set_user("Administrator")
 	try:
@@ -137,10 +143,7 @@ def _receive_attlog(request, settings, device, sn, label):
 		frappe.set_user(previous_user)
 
 	# Only now (everything was processed) is it safe to remember how far this device has got.
-	stamp = (request.args.get("Stamp") or "").strip()
-	if stamp:
-		frappe.db.set_value("ADMS Bridge Device", device.name, "last_stamp", stamp, update_modified=False)
-		frappe.clear_document_cache(SETTINGS, SETTINGS)
+	_remember_stamp(request, device)
 
 	unmatched = summary["unmatched"]
 	problems = bool(summary["rejected"] or unmatched or bad_lines)
@@ -160,6 +163,30 @@ def _receive_attlog(request, settings, device, sn, label):
 		sn,
 		"\n".join(details),
 	)
+
+
+def _queue_for_forwarding(request, settings, device, sn, punches, bad_lines):
+	"""This machine belongs to another site: keep its punches in the forward queue, never as local check-ins."""
+	summary = forward.enqueue_punches(
+		punches, device=device, offset_minutes=cint(settings.time_offset_minutes), import_from=settings.import_from
+	)
+	_remember_stamp(request, device)
+	if summary["queued"]:
+		forward.kick()
+	_log(
+		"Warning" if bad_lines else "Info",
+		f"{len(punches)} punches for {device.forward_to_site}: {summary['queued']} queued, "
+		f"{summary['repeat']} already queued, {summary['too_old']} before start date",
+		sn,
+		("Lines that could not be read:\n" + "\n".join(bad_lines[:20])) if bad_lines else "",
+	)
+
+
+def _remember_stamp(request, device):
+	stamp = (request.args.get("Stamp") or "").strip()
+	if stamp:
+		frappe.db.set_value("ADMS Bridge Device", device.name, "last_stamp", stamp, update_modified=False)
+		frappe.clear_document_cache(SETTINGS, SETTINGS)
 
 
 def _round_rules(settings):
