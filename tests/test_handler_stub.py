@@ -409,6 +409,7 @@ class FakeRemote:
 	"""Stands in for the other site's REST API."""
 	employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
 	down = False
+	saves_now = False
 
 	def __init__(self, device):
 		self.created = FakeRemote.created
@@ -429,13 +430,15 @@ class FakeRemote:
 		if employee == "HR-EMP-2" and FakeRemote.refuse_2:
 			raise FakeRemote.refused("Employee HR-EMP-2 is not active")
 		self.created.append((employee, when))
-		return f"CHK-{len(self.created)}"
+		if FakeRemote.saves_now:  # the other site replaced the time (no write permission on that field)
+			return f"CHK-{len(self.created)}", datetime(2026, 10, 5, 9, 30)
+		return f"CHK-{len(self.created)}", when
 
 
 @pytest.fixture
 def remote(env):
 	forward = importlib.import_module("adms_bridge.adms.forward")
-	FakeRemote.created, FakeRemote.down, FakeRemote.refuse_2 = [], False, False
+	FakeRemote.created, FakeRemote.down, FakeRemote.refuse_2, FakeRemote.saves_now = [], False, False, False
 	FakeRemote.employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
 	FakeRemote.refused = forward.RemoteRefused
 	forward.RemoteSite = FakeRemote
@@ -554,3 +557,22 @@ def test_plain_machine_still_reports_unmatched_as_not_saved(env):
 	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "99\t2026-10-05 08:00:00\t0\t1\n")
 	assert env.db.queue == [] and env.db.logs[-1]["kind"] == "Warning"
 	assert "1 unmatched" in env.db.logs[-1]["summary"] and "NOT saved" in env.db.logs[-1]["details"]
+
+
+def test_time_replaced_by_the_other_site_is_reported_and_never_resent(env, remote):
+	remote.cls.saves_now = True
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
+	row = env.db.queue[0]
+	assert row["status"] == "Sent" and "TIME CHANGED" in row["last_error"] and row["remote_checkin"] == "CHK-1"
+	log = env.db.logs[-1]
+	assert log["kind"] == "Warning" and "1 TIME CHANGED" in log["summary"] and "CHK-1" in log["details"]
+	remote.forward.process_queue()
+	assert len(remote.created) == 1  # not sent a second time
+
+
+def test_matching_time_is_a_normal_send(env, remote):
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
+	assert env.db.queue[0]["status"] == "Sent" and not env.db.queue[0]["last_error"]
+	assert env.db.logs[-1]["kind"] == "Info"

@@ -119,8 +119,9 @@ def process_queue():
 def _send_device_rows(device, rows, window):
 	client = RemoteSite(device)
 	employees = client.employees_by_pin()
-	sent = unmatched = repeat = failed = 0
+	sent = unmatched = repeat = failed = shifted = 0
 	ready = []
+	wrong_list = []
 	for row in rows:
 		employee = employees.get(normalize_pin(row.pin))
 		if not employee:
@@ -146,15 +147,35 @@ def _send_device_rows(device, rows, window):
 				_mark(row, "Failed", employee=employee, error=str(exc)[:1000])
 				failed += 1
 				continue
+			remote, saved = remote if isinstance(remote, tuple) else (remote, None)
 			seen.append(when)
-			_mark(row, "Sent", employee=employee, remote=remote)
+			# The other site can silently replace the time with "now" when the API user may not write that
+			# field (permission level). It exists over there now, so never send it again; report it loudly.
+			wrong = saved is not None and abs((saved - when).total_seconds()) > 1
+			_mark(
+				row,
+				"Sent",
+				employee=employee,
+				remote=remote,
+				error=f"TIME CHANGED on the other site: sent {when}, saved {saved}. Fix check-in {remote} there." if wrong else None,
+			)
 			frappe.db.commit()  # it now exists over there: never let a later error undo this mark
 			sent += 1
+			if wrong:
+				shifted += 1
+				wrong_list.append(f"{employee}: punch {when} was saved as {saved} ({remote})")
 	if sent or unmatched or failed:
 		_log(
-			"Warning" if (unmatched or failed) else "Info",
-			f"Forwarded to {device.forward_to_site}: {sent} sent, {repeat} already there, {unmatched} unmatched, {failed} refused",
+			"Warning" if (unmatched or failed or shifted) else "Info",
+			f"Forwarded to {device.forward_to_site}: {sent} sent, {repeat} already there, {unmatched} unmatched, {failed} refused"
+			+ (f", {shifted} TIME CHANGED" if shifted else ""),
 			device.serial_number,
+			(
+				"The other site saved these check-ins with a different time than the punch. Its API user most likely lacks "
+				"Write permission on the level of Employee Checkin's Time field. Correct these there:\n" + "\n".join(wrong_list)
+			)
+			if shifted
+			else "",
 		)
 
 
@@ -219,7 +240,8 @@ class RemoteSite:
 			found.setdefault(r["employee"], []).append(get_datetime(r["time"]))
 		return found
 
-	def create_checkin(self, employee, when, device_id) -> str:
+	def create_checkin(self, employee, when, device_id) -> tuple:
+		"""Returns (name of the check-in over there, the time it was actually saved with)."""
 		resp = self.session.post(
 			f"{self.base}/api/resource/Employee Checkin",
 			json={"employee": employee, "time": when.strftime("%Y-%m-%d %H:%M:%S"), "device_id": device_id},
@@ -229,7 +251,14 @@ class RemoteSite:
 			resp.raise_for_status()  # key or site problem: the whole run is retried later
 		if resp.status_code >= 400:
 			raise RemoteRefused(f"HTTP {resp.status_code} creating check-in for {employee} at {when}: {resp.text[:300]}")
-		return (resp.json().get("data") or {}).get("name") or ""
+		data = resp.json().get("data") or {}
+		saved = None
+		if data.get("time"):
+			try:
+				saved = get_datetime(data["time"])
+			except Exception:
+				saved = None
+		return data.get("name") or "", saved
 
 
 def clear_old_queue():

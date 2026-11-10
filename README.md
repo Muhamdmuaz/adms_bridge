@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.7.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 57 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
+> **Status: v0.7.1.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 59 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -67,6 +67,7 @@ as an Employee Checkin, matched by **that** site's *Employee → Attendance Devi
 - If the other site is down or the key is wrong, rows stay *Failed* and are retried; nothing is lost.
 - A punch whose ID matches nobody there stays *Unmatched* and is retried for 7 days, so adding the ID afterwards still brings it in.
 - A punch already on the other site (same employee within *Ignore Repeat Punch Within*) is not sent twice.
+- The API user on the other site also needs **Write on the permission level of Employee Checkin's *Time* field** (if that field is on level 1), otherwise Frappe silently saves "now" instead of the punch time. The app checks the saved time and writes a **TIME CHANGED** warning to ADMS Bridge Log if that happens (v0.7.1).
 - *Import Punches From* and *Time Offset* apply; rounding rules do not (they belong to this site's Shift Types).
 - A forwarding machine is left out of this site's Shift Type sync time, so it never holds this site's attendance back.
 
