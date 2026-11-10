@@ -112,6 +112,13 @@ def env(monkeypatch):
 	fake.enqueued = []
 	fake.enqueue = lambda method, **kw: fake.enqueued.append(method)
 	fake.get_traceback = lambda: "tb"
+
+	class FakeCache(dict):
+		def get_value(self, key): return self.get(key)
+		def set_value(self, key, value, expires_in_sec=None): self[key] = value
+		def delete_value(self, key): self.pop(key, None)
+
+	fake.cache = FakeCache()
 	fake.ValidationError = type("ValidationError", (Exception,), {})
 	utils = types.ModuleType("frappe.utils")
 	utils.add_days = lambda d, n: d + timedelta(days=n)
@@ -410,9 +417,11 @@ class FakeRemote:
 	employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
 	down = False
 	saves_now = False
+	calls = 0
 
 	def __init__(self, device):
 		self.created = FakeRemote.created
+		FakeRemote.calls += 1
 		if FakeRemote.down:
 			raise ConnectionError("site unreachable")
 
@@ -439,6 +448,7 @@ class FakeRemote:
 def remote(env):
 	forward = importlib.import_module("adms_bridge.adms.forward")
 	FakeRemote.created, FakeRemote.down, FakeRemote.refuse_2, FakeRemote.saves_now = [], False, False, False
+	FakeRemote.calls = 0
 	FakeRemote.employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
 	FakeRemote.refused = forward.RemoteRefused
 	forward.RemoteSite = FakeRemote
@@ -457,8 +467,9 @@ def test_queue_is_sent_to_the_other_site(env, remote):
 	q = {x["pin"]: x for x in env.db.queue}
 	assert q["1001"]["status"] == "Sent" and q["1001"]["remote_checkin"] == "CHK-1"
 	assert q["2"]["status"] == "Unmatched"
-	# the ID is added to the employee over there: the next run brings the punch in
+	# the ID is added to the employee over there: the next retry (every 30 minutes) brings the punch in
 	remote.cls.employees["2"] = "HR-EMP-9"
+	env.clock.now += timedelta(minutes=30)
 	remote.forward.process_queue()
 	assert remote.created[-1] == ("HR-EMP-9", datetime(2026, 10, 5, 8, 2)) and q["2"]["status"] == "Sent"
 	remote.forward.process_queue()
@@ -478,6 +489,7 @@ def test_site_down_keeps_punches_for_the_next_run(env, remote):
 	remote.forward.process_queue()
 	assert env.db.queue[0]["status"] == "Failed" and remote.created == []
 	remote.cls.down = False
+	env.clock.now += timedelta(minutes=5)  # the first wait after a failure
 	remote.forward.process_queue()
 	assert env.db.queue[0]["status"] == "Sent" and len(remote.created) == 1
 
@@ -576,3 +588,83 @@ def test_matching_time_is_a_normal_send(env, remote):
 	remote.forward.process_queue()
 	assert env.db.queue[0]["status"] == "Sent" and not env.db.queue[0]["last_error"]
 	assert env.db.logs[-1]["kind"] == "Info"
+
+
+# ---- a broken site or key must not cost a request + a log every scheduler tick (v0.7.2) ----
+
+def _tick(env, remote, minutes):
+	env.clock.now += timedelta(minutes=minutes)
+	remote.forward.process_queue()
+
+
+def test_broken_site_waits_longer_and_longer_and_is_logged_once(env, remote):
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.cls.down = True
+	logs = len(env.db.logs)
+	remote.forward.process_queue()
+	assert remote.cls.calls == 1 and len(env.db.logs) == logs + 1 and "failed" in env.db.logs[-1]["summary"]
+	tries = [remote.cls.calls]
+	for _ in range(30):  # two hours of 4-minute ticks
+		_tick(env, remote, 4)
+		tries.append(remote.cls.calls)
+	assert remote.cls.calls <= 6  # 5, 10, 20, 40, 60 minute waits instead of 30 tries
+	assert len(env.db.logs) == logs + 1  # same error: not written again every try
+	_tick(env, remote, 6 * 60)  # still broken hours later: one reminder
+	assert len(env.db.logs) == logs + 2 and "tries in a row" in env.db.logs[-1]["summary"]
+	remote.cls.down = False
+	_tick(env, remote, 60)
+	assert env.db.queue[0]["status"] == "Sent" and "works again" in env.db.logs[-1]["summary"]
+
+
+def test_saving_the_settings_tries_again_at_once(env, remote):
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.cls.down = True
+	remote.forward.process_queue()
+	remote.cls.down = False
+	_tick(env, remote, 1)
+	assert remote.created == []  # still resting
+	env.device.modified = "2026-10-05 09:01:30"  # key fixed and settings saved
+	_tick(env, remote, 1)
+	assert env.db.queue[0]["status"] == "Sent"
+
+
+def test_unmatched_punches_are_retried_every_30_minutes_not_every_tick(env, remote):
+	_upload(env, "2\t2026-10-05 08:02:00\t0\t1\n")
+	remote.forward.process_queue()
+	assert env.db.queue[0]["status"] == "Unmatched" and remote.cls.calls == 1
+	for _ in range(7):  # 28 minutes
+		_tick(env, remote, 4)
+	assert remote.cls.calls == 1
+	_tick(env, remote, 4)
+	assert remote.cls.calls == 2
+
+
+def test_new_punch_is_sent_at_once_even_while_unmatched_ones_wait(env, remote):
+	_upload(env, "2\t2026-10-05 08:02:00\t0\t1\n")
+	remote.forward.process_queue()
+	_upload(env, "1001\t2026-10-05 08:10:00\t0\t1\n")
+	_tick(env, remote, 4)
+	q = {x["pin"]: x for x in env.db.queue}
+	assert q["1001"]["status"] == "Sent" and q["2"]["attempts"] == 1  # the unmatched one was not retried yet
+
+
+def test_same_refusal_is_logged_once(env, remote):
+	remote.cls.refuse_2 = True
+	_upload(env, "1002\t2026-10-05 08:00:00\t0\t1\n")
+	remote.forward.process_queue()
+	logs = len(env.db.logs)
+	_tick(env, remote, 30)
+	assert env.db.queue[0]["status"] == "Failed" and env.db.queue[0]["attempts"] == 2
+	assert len(env.db.logs) == logs  # retried quietly
+
+
+def test_paused_machine_keeps_queuing_but_sends_nothing(env, remote):
+	env.device.forward_paused = 1
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	logs = len(env.db.logs)
+	for _ in range(5):
+		_tick(env, remote, 4)
+	assert env.db.queue[0]["status"] == "Pending" and remote.cls.calls == 0 and len(env.db.logs) == logs
+	env.device.forward_paused = 0
+	_tick(env, remote, 4)
+	assert env.db.queue[0]["status"] == "Sent"

@@ -10,6 +10,10 @@ same transaction that answers the machine, so nothing is lost) and pushed over t
 - A punch whose ID matches nobody there stays queued as "Unmatched" and is retried for a few days,
   so adding the ID to the Employee afterwards still brings the punch in.
 - A punch already present there (same employee, within "Ignore Repeat Punch Within") is not sent twice.
+- The scheduler ticks every ~4 minutes, but a site that fails as a whole (down, key wrong) is left alone for
+  5, 10, 20, 40 and then 60 minutes between tries and logged once (again only every few hours), and Unmatched /
+  refused punches are retried every 30 minutes, so a problem never turns into a request + log every tick.
+- "Pause Sending" on the machine row keeps queuing punches but sends nothing until it is unticked.
 """
 import json
 
@@ -24,6 +28,9 @@ SETTINGS = "ADMS Bridge Settings"
 RETRY_DAYS = 7  # unmatched / failing punches are retried this long, then left as they are
 BATCH = 500
 TIMEOUT = 30
+RETRY_EVERY_MINUTES = 30  # Unmatched / refused punches are tried again this often, not on every tick
+WAIT_MINUTES = (5, 10, 20, 40, 60)  # after the other site fails as a whole: wait this long before the next try
+REMIND_HOURS = 6  # a site that keeps failing with the same error is logged again only this often
 
 
 def enqueue_punches(punches, *, device, offset_minutes, import_from=None) -> dict:
@@ -85,11 +92,12 @@ def kick():
 
 def process_queue():
 	"""Scheduler / background job: push every waiting punch to its site."""
-	since = add_days(now_datetime(), -RETRY_DAYS)
+	now = now_datetime()
+	since = add_days(now, -RETRY_DAYS)
 	waiting = frappe.get_all(
 		QUEUE,
 		filters={"status": ["in", ["Pending", "Unmatched", "Failed"]], "punch_time": [">=", since]},
-		fields=["name", "status", "device_sn", "device_name", "target_site", "pin", "punch_time", "attempts"],
+		fields=["name", "status", "device_sn", "device_name", "target_site", "pin", "punch_time", "attempts", "last_error"],
 		order_by="punch_time asc",
 		limit_page_length=BATCH,
 	)
@@ -104,16 +112,98 @@ def process_queue():
 		by_device.setdefault(row.device_sn, []).append(row)
 	for sn, rows in by_device.items():
 		device = devices.get((sn or "").strip().lower())
-		if device is None or not device.get("forward_to_site"):
-			continue  # forwarding was switched off for this machine: leave its rows alone
+		if device is None or not device.get("forward_to_site") or cint(device.get("forward_paused")):
+			continue  # forwarding switched off or paused for this machine: leave its rows alone
+		health = _Health(device)
+		if health.resting(now):
+			continue  # the other site failed a moment ago: no request, no log, until its wait is over
+		retry = health.retry_due(now)
+		due = [r for r in rows if r.status == "Pending" or retry]
+		if not due:
+			continue
 		try:
-			_send_device_rows(device, rows, window)
-		except Exception as exc:  # the other site is down / key wrong: try again next run
+			_send_device_rows(device, due, window)
+		except Exception as exc:  # the other site is down / key wrong: try again after a growing wait
 			frappe.db.rollback()
-			for row in rows:
-				_mark(row, "Failed", error=str(exc)[:1000])
-			_log("Warning", f"Forwarding to {device.forward_to_site} failed: {str(exc)[:80]}", sn, frappe.get_traceback())
+			error = str(exc)[:1000]
+			for row in due:
+				_mark(row, "Failed", error=error)
+			kind = f"{type(exc).__name__} {getattr(getattr(exc, 'response', None), 'status_code', '') or ''}".strip()
+			if health.failed(now, kind):
+				fails = health.data["fails"]
+				_log(
+					"Warning",
+					f"Forwarding to {device.forward_to_site} failed"
+					+ (f" ({fails} tries in a row)" if fails > 1 else "")
+					+ f": {error[:70]}",
+					sn,
+					f"Punches stay in ADMS Bridge Forward Queue; nothing is lost. Next try after {health.data['wait_until']} "
+					f"(waits grow to {WAIT_MINUTES[-1]} minutes; saving ADMS Bridge Settings tries again at once). "
+					f"While it keeps failing this is logged again only every {REMIND_HOURS} hours.\n\n" + frappe.get_traceback(),
+				)
+		else:
+			before = health.worked()
+			if before:
+				_log("Info", f"Forwarding to {device.forward_to_site} works again after {before} failed tries", sn)
+			if retry:
+				health.retried(now)
+		health.save()
 		frappe.db.commit()
+
+
+def _cache():
+	cache = frappe.cache
+	return cache if hasattr(cache, "get_value") else cache()
+
+
+class _Health:
+	"""What the other site of one machine did lately, kept in Redis (not the database): when to try next.
+	Any change to the machine's row (site, key, secret, a re-save of the settings) starts it fresh."""
+
+	def __init__(self, device):
+		self.key = f"adms_bridge:forward:{(device.serial_number or '').strip().lower()}"
+		sig = "|".join(str(device.get(f) or "") for f in ("forward_to_site", "forward_api_key", "modified"))
+		data = _cache().get_value(self.key) or {}
+		self.data = data if isinstance(data, dict) and data.get("sig") == sig else {"sig": sig}
+
+	def resting(self, now) -> bool:
+		until = self.data.get("wait_until")
+		return bool(until and now < get_datetime(until))
+
+	def retry_due(self, now) -> bool:
+		after = self.data.get("retry_after")
+		return not after or now >= get_datetime(after)
+
+	def retried(self, now):
+		self.data["retry_after"] = add_to_date(now, minutes=RETRY_EVERY_MINUTES)
+
+	def failed(self, now, error) -> bool:
+		"""Count one more failure, set the next try. True when this one should be written to the log.
+		`error` is the KIND of failure (e.g. "HTTPError 401"), so changing details do not count as new."""
+		fails = cint(self.data.get("fails")) + 1
+		logged = self.data.get("logged_at")
+		tell = (
+			fails == 1
+			or error != self.data.get("error")
+			or not logged
+			or now >= add_to_date(get_datetime(logged), hours=REMIND_HOURS)
+		)
+		self.data.update(
+			fails=fails, error=error, wait_until=add_to_date(now, minutes=WAIT_MINUTES[min(fails, len(WAIT_MINUTES)) - 1])
+		)
+		if tell:
+			self.data["logged_at"] = now
+		return tell
+
+	def worked(self) -> int:
+		"""The site answered: forget the failures. Returns how many there were in a row."""
+		before = cint(self.data.get("fails"))
+		for k in ("fails", "error", "wait_until", "logged_at"):
+			self.data.pop(k, None)
+		return before
+
+	def save(self):
+		_cache().set_value(self.key, self.data, expires_in_sec=RETRY_DAYS * 24 * 3600)
 
 
 def _send_device_rows(device, rows, window):
@@ -144,8 +234,10 @@ def _send_device_rows(device, rows, window):
 			try:
 				remote = client.create_checkin(employee, when, device.device_name or device.serial_number)
 			except RemoteRefused as exc:  # e.g. that employee was made inactive: report it, keep going
-				_mark(row, "Failed", employee=employee, error=str(exc)[:1000])
-				failed += 1
+				error = str(exc)[:1000]
+				if row.get("status") != "Failed" or (row.get("last_error") or "") != error:
+					failed += 1  # only a new refusal is logged, not every retry of the same one
+				_mark(row, "Failed", employee=employee, error=error)
 				continue
 			remote, saved = remote if isinstance(remote, tuple) else (remote, None)
 			seen.append(when)

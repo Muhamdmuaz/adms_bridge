@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-10-31 12:00:00.000000",
+ "modified": "2026-11-10 17:40:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -24,6 +24,7 @@
   "forward_section",
   "forward_to_site",
   "forward_only_unmatched",
+  "forward_paused",
   "forward_api_key",
   "forward_api_secret"
  ],
@@ -90,6 +91,14 @@
    "fieldname": "forward_only_unmatched",
    "fieldtype": "Check",
    "label": "Only Forward Punches Nobody Here Matches"
+  },
+  {
+   "default": "0",
+   "depends_on": "forward_to_site",
+   "description": "Ticked: punches are still kept in ADMS Bridge Forward Queue, but nothing is sent to the other site (no requests, nothing lost). Untick to send everything that waited.",
+   "fieldname": "forward_paused",
+   "fieldtype": "Check",
+   "label": "Pause Sending"
   },
   {
    "fieldname": "forward_api_key",
