@@ -90,16 +90,21 @@ def _touch_device(settings, device):
 
 
 def _advance_shift_sync():
-	"""Sync point = the oldest 'last heard from' among the enabled (non-forwarding) devices, so a silent device
+	"""Sync point = the oldest 'last heard from' among the enabled devices that bring in this site's punches, so a silent device
 	(offline, or never connected) holds attendance back instead of marking its people absent."""
 	rows = frappe.get_all(
 		"ADMS Bridge Device",
 		filters={"parent": SETTINGS, "parenttype": SETTINGS, "enabled": 1},
-		fields=["last_seen", "forward_to_site"],
+		fields=["last_seen", "forward_to_site", "forward_only_unmatched"],
 		parent_doctype=SETTINGS,
 	)
 	# A machine whose punches go to another site says nothing about THIS site's attendance.
-	seen = [row.last_seen for row in rows if not (row.get("forward_to_site") or "").strip()]
+	# A shared machine (only unmatched punches forwarded) still carries this site's people, so it counts.
+	seen = [
+		row.last_seen
+		for row in rows
+		if not (row.get("forward_to_site") or "").strip() or cint(row.get("forward_only_unmatched"))
+	]
 	if not seen or any(value is None for value in seen):
 		return
 	frappe.db.set_value(
@@ -123,7 +128,8 @@ def _is_attendance_upload(request) -> bool:
 def _receive_attlog(request, settings, device, sn, label):
 	punches, bad_lines = protocol.parse_attlog(request.get_data().decode("utf-8", "replace"))
 
-	if (device.get("forward_to_site") or "").strip():
+	forward_to = (device.get("forward_to_site") or "").strip()
+	if forward_to and not cint(device.get("forward_only_unmatched")):
 		_queue_for_forwarding(request, settings, device, sn, punches, bad_lines)
 		return
 
@@ -142,13 +148,31 @@ def _receive_attlog(request, settings, device, sn, label):
 	finally:
 		frappe.set_user(previous_user)
 
+	# Shared machine: whoever is nobody here belongs to the other site. Queued in this same transaction,
+	# before the stamp is remembered, so a crash makes the machine re-send and nothing is lost.
+	forwarded = None
+	if forward_to and summary["unmatched_punches"]:
+		forwarded = forward.enqueue_punches(
+			summary["unmatched_punches"],
+			device=device,
+			offset_minutes=cint(settings.time_offset_minutes),
+			import_from=settings.import_from,
+		)
+		if forwarded["queued"]:
+			forward.kick()
+
 	# Only now (everything was processed) is it safe to remember how far this device has got.
 	_remember_stamp(request, device)
 
 	unmatched = summary["unmatched"]
-	problems = bool(summary["rejected"] or unmatched or bad_lines)
+	problems = bool(summary["rejected"] or (unmatched and not forward_to) or bad_lines)
 	details = []
-	if unmatched:
+	if unmatched and forward_to:
+		details.append(
+			f"No Active employee here has this Attendance Device ID, so these punches were sent on to {forward_to} "
+			"(see ADMS Bridge Forward Queue):\n" + "\n".join(unmatched[:MAX_LISTED])
+		)
+	elif unmatched:
 		details.append(
 			"No Active employee has this Attendance Device ID, so these punches were NOT saved "
 			"(the device considers them delivered):\n" + "\n".join(unmatched[:MAX_LISTED])
@@ -159,7 +183,8 @@ def _receive_attlog(request, settings, device, sn, label):
 	_log(
 		"Warning" if problems else "Info",
 		f"{len(punches)} punches: {summary['created']} created ({summary['rounded']} rounded), {summary['repeat']} already recorded, "
-		f"{summary['too_old']} before start date, {summary['rejected']} rejected, {len(unmatched)} unmatched",
+		f"{summary['too_old']} before start date, {summary['rejected']} rejected, "
+		+ (f"{forwarded['queued']} forwarded" if forwarded is not None else f"{len(unmatched)} unmatched"),
 		sn,
 		"\n".join(details),
 	)

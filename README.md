@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.6.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 42 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding).
+> **Status: v0.7.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 57 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -69,6 +69,21 @@ as an Employee Checkin, matched by **that** site's *Employee → Attendance Devi
 - A punch already on the other site (same employee within *Ignore Repeat Punch Within*) is not sent twice.
 - *Import Punches From* and *Time Offset* apply; rounding rules do not (they belong to this site's Shift Types).
 - A forwarding machine is left out of this site's Shift Type sync time, so it never holds this site's attendance back.
+
+## Share one machine between two sites (v0.7)
+
+When one machine is used by people of **both** sites (for example the Veneer department on this site and the factory on another),
+fill *Forward to another site* on that machine's row as above and also tick **Only Forward Punches Nobody Here Matches**:
+
+- A punch whose *Attendance Device ID* matches an **Active Employee on this site** becomes a check-in **here**, exactly as before
+  (rounding rules apply).
+- Every other punch goes to **ADMS Bridge Forward Queue** and on to the other site, matched there by its own *Attendance Device ID*.
+- To move a person to the other site: clear the *Attendance Device ID* here (or set the Employee to *Left*) and put the same ID on
+  their Employee over there. Their next punches go across by themselves.
+- The machine still counts for this site's Shift Type sync time (it carries this site's people).
+- **ADMS Bridge Log** shows per upload how many were created here and how many were forwarded.
+
+Leave the box unticked to forward **every** punch of the machine (v0.6 behaviour).
 
 ## What it does with each request
 

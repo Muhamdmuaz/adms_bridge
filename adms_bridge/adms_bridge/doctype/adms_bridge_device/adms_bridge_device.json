@@ -23,6 +23,7 @@
   "last_handshake",
   "forward_section",
   "forward_to_site",
+  "forward_only_unmatched",
   "forward_api_key",
   "forward_api_secret"
  ],
@@ -81,6 +82,14 @@
    "fieldtype": "Data",
    "label": "Forward To Site",
    "description": "Leave empty for this site. Set e.g. https://other-company.frappe.cloud and EVERY punch of this machine is sent there as an Employee Checkin instead of being saved here."
+  },
+  {
+   "default": "0",
+   "depends_on": "forward_to_site",
+   "description": "Ticked: punches of people who are an Active Employee on THIS site stay here as check-ins; only punches whose Attendance Device ID matches nobody here are sent to the other site. Unticked: every punch of this machine goes to the other site.",
+   "fieldname": "forward_only_unmatched",
+   "fieldtype": "Check",
+   "label": "Only Forward Punches Nobody Here Matches"
   },
   {
    "fieldname": "forward_api_key",

@@ -65,11 +65,16 @@ def import_punches(
 	  at the rule's exact time; the real punch time is kept in `adms_raw_time`. Every other punch is untouched.
 	- A punch within `repeat_seconds` of an existing check-in of the same employee is skipped
 	  (compared on the real punch times, so a re-sent punch is recognised even after rounding).
+	- Punches whose ID matches no Active employee are listed in `unmatched` (text) and `unmatched_punches`
+	  (the original punch objects, so a caller can send them on to another site).
 	- Only HRMS validation errors (inactive employee, ...) are absorbed and reported. Anything else
 	  (database trouble) propagates, so the caller can refuse the request and the device retries later.
 	"""
 	window = max(int(repeat_seconds or 0), 0)
-	summary = {"created": 0, "repeat": 0, "rejected": 0, "too_old": 0, "rounded": 0, "unmatched": [], "reasons": []}
+	summary = {
+		"created": 0, "repeat": 0, "rejected": 0, "too_old": 0, "rounded": 0,
+		"unmatched": [], "unmatched_punches": [], "reasons": [],
+	}
 	employees = active_employees_by_pin()
 	cutoff = get_datetime(import_from) if import_from else None
 	with_raw = bool(frappe.db.has_column("Employee Checkin", RAW_FIELD))
@@ -84,6 +89,7 @@ def import_punches(
 		employee = employees.get(normalize_pin(punch.pin))
 		if not employee:
 			summary["unmatched"].append(f"ID {punch.pin} at {raw}")
+			summary["unmatched_punches"].append(punch)  # as received (offset not applied), for forwarding
 			continue
 		ready.append((punch, employee, raw, snap_punch(raw, round_rules, lambda t, e=employee: _shift_type_of(e, t))))
 	if not ready:

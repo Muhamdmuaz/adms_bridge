@@ -86,7 +86,7 @@ def env(monkeypatch):
 	def get_all(doctype, filters=None, fields=None, limit_page_length=None, pluck=None, parent_doctype=None, order_by=None):
 		db.queries += 1
 		if doctype == "ADMS Bridge Device":
-			return [Row(last_seen=r.last_seen, forward_to_site=r.get("forward_to_site")) for r in db.device_rows if r.enabled]
+			return [Row(last_seen=r.last_seen, forward_to_site=r.get("forward_to_site"), forward_only_unmatched=r.get("forward_only_unmatched")) for r in db.device_rows if r.enabled]
 		if doctype == "ADMS Bridge Forward Queue" and "status" in filters:
 			wanted = filters["status"][1]
 			return [Row(**q) for q in sorted(db.queue, key=lambda q: q["punch_time"]) if q["status"] in wanted]
@@ -486,3 +486,71 @@ def test_one_refused_checkin_does_not_stop_the_others(env, remote):
 	q = {x["pin"]: x for x in env.db.queue}
 	assert q["1002"]["status"] == "Failed" and "not active" in q["1002"]["last_error"]
 	assert q["1001"]["status"] == "Sent"
+
+
+# ---- shared machine: only punches that match nobody here go to the other site (v0.7) ----
+
+def _shared(env):
+	_forwarding(env)
+	env.device.forward_only_unmatched = 1
+	return env
+
+
+def test_shared_machine_keeps_our_people_here_and_forwards_the_rest(env):
+	_shared(env)
+	body = "7\t2026-10-05 08:00:00\t0\t1\n1001\t2026-10-05 08:01:00\t0\t1\n"
+	assert env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=5", body) == (200, "OK\n")
+	assert [c["employee"] for c in env.db.checkins] == ["EMP-0001"]  # ID 7 is ours: a check-in here
+	assert [(q["pin"], q["status"]) for q in env.db.queue] == [("1001", "Pending")]  # 1001 is nobody here
+	assert env.fake.enqueued == ["adms_bridge.adms.forward.process_queue"]
+	log = env.db.logs[-1]
+	assert "1 created" in log["summary"] and "1 forwarded" in log["summary"] and log["kind"] == "Info"
+	assert "sent on to https://cwc.example.com" in log["details"]
+	assert env.device.last_stamp == "5"
+
+
+def test_shared_machine_resend_creates_and_queues_nothing_twice(env):
+	_shared(env)
+	body = "7\t2026-10-05 08:00:00\t0\t1\n1001\t2026-10-05 08:01:00\t0\t1\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=5", body)
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=5", body)
+	assert len(env.db.checkins) == 1 and len(env.db.queue) == 1
+
+
+def test_shared_machine_forwards_with_offset_and_start_date_applied_once(env):
+	_shared(env)
+	env.settings.import_from = datetime(2026, 10, 5, 0, 0)
+	env.settings.time_offset_minutes = 60
+	body = "1001\t2026-10-04 22:00:00\t0\t1\n1001\t2026-10-05 08:00:00\t0\t1\n"
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", body)
+	assert [q["punch_time"] for q in env.db.queue] == [datetime(2026, 10, 5, 9, 0)]
+
+
+def test_shared_machine_forwarded_punches_reach_the_other_site(env, remote):
+	env.device.forward_only_unmatched = 1
+	_upload(env, "8\t2026-10-05 08:00:00\t0\t1\n1002\t2026-10-05 08:05:00\t0\t1\n")
+	remote.forward.process_queue()
+	assert [c["employee"] for c in env.db.checkins] == ["EMP-0002"]
+	assert remote.created == [("HR-EMP-2", datetime(2026, 10, 5, 8, 5))]
+
+
+def test_shared_machine_still_counts_for_this_sites_attendance(env):
+	other = Row(name="row2", serial_number="SN-2", device_name="factory", enabled=1, last_stamp=None,
+		last_seen=None, last_handshake=None, forward_to_site="https://cwc.example.com", forward_only_unmatched=1)
+	env.db.device_rows.append(other)
+	env.settings.devices.append(other)
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert env.db.shift_sync["Day"] is None  # the silent shared machine holds this site back, like any local one
+
+
+def test_untick_means_whole_machine_is_forwarded_as_before(env):
+	_forwarding(env)
+	env.device.forward_only_unmatched = 0
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "7\t2026-10-05 08:00:00\t0\t1\n")
+	assert env.db.checkins == [] and [q["pin"] for q in env.db.queue] == ["7"]
+
+
+def test_plain_machine_still_reports_unmatched_as_not_saved(env):
+	env.call("POST", "/iclock/cdata?SN=SN-1&table=ATTLOG&Stamp=1", "99\t2026-10-05 08:00:00\t0\t1\n")
+	assert env.db.queue == [] and env.db.logs[-1]["kind"] == "Warning"
+	assert "1 unmatched" in env.db.logs[-1]["summary"] and "NOT saved" in env.db.logs[-1]["details"]
