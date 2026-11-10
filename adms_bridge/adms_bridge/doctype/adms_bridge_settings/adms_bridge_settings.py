@@ -16,3 +16,10 @@ class ADMSBridgeSettings(Document):
 				frappe.throw(_("Row {0}: choose the Shift Type this rule is for.").format(row.idx))
 			if cint(row.enabled) and not (before or after):
 				frappe.throw(_("Row {0}: set Minutes Before and/or Minutes After, or untick Enabled.").format(row.idx))
+
+	def on_update(self):
+		# Saving the settings (e.g. after fixing a key) sends punches that failed or matched nobody, once.
+		if any((r.get("forward_to_site") or "").strip() for r in self.get("devices") or []):
+			from adms_bridge.adms import forward
+
+			forward.kick(include_failed=True)

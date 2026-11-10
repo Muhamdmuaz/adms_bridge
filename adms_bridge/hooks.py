@@ -15,6 +15,9 @@ after_migrate = "adms_bridge.install.ensure_custom_fields"
 before_request = ["adms_bridge.adms.handler.before_request"]
 
 scheduler_events = {
-	"all": ["adms_bridge.adms.forward.process_queue"],
-	"daily": ["adms_bridge.adms.handler.clear_old_logs", "adms_bridge.adms.forward.clear_old_queue"],
+	"daily": [
+		"adms_bridge.adms.handler.clear_old_logs",
+		"adms_bridge.adms.forward.clear_old_queue",
+		"adms_bridge.adms.forward.retry_waiting",
+	],
 }

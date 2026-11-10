@@ -467,10 +467,9 @@ def test_queue_is_sent_to_the_other_site(env, remote):
 	q = {x["pin"]: x for x in env.db.queue}
 	assert q["1001"]["status"] == "Sent" and q["1001"]["remote_checkin"] == "CHK-1"
 	assert q["2"]["status"] == "Unmatched"
-	# the ID is added to the employee over there: the next retry (every 30 minutes) brings the punch in
+	# the ID is added to the employee over there: the next retry (daily, or on saving settings) brings it in
 	remote.cls.employees["2"] = "HR-EMP-9"
-	env.clock.now += timedelta(minutes=30)
-	remote.forward.process_queue()
+	remote.forward.process_queue(include_failed=True)
 	assert remote.created[-1] == ("HR-EMP-9", datetime(2026, 10, 5, 8, 2)) and q["2"]["status"] == "Sent"
 	remote.forward.process_queue()
 	assert len(remote.created) == 2  # Sent rows are never sent again
@@ -489,8 +488,7 @@ def test_site_down_keeps_punches_for_the_next_run(env, remote):
 	remote.forward.process_queue()
 	assert env.db.queue[0]["status"] == "Failed" and remote.created == []
 	remote.cls.down = False
-	env.clock.now += timedelta(minutes=5)  # the first wait after a failure
-	remote.forward.process_queue()
+	remote.forward.retry_waiting()
 	assert env.db.queue[0]["status"] == "Sent" and len(remote.created) == 1
 
 
@@ -590,62 +588,51 @@ def test_matching_time_is_a_normal_send(env, remote):
 	assert env.db.logs[-1]["kind"] == "Info"
 
 
-# ---- a broken site or key must not cost a request + a log every scheduler tick (v0.7.2) ----
+# ---- like a local import: one try per punch, no 4-minute loop; retry daily or on saving settings (v0.8) ----
 
-def _tick(env, remote, minutes):
-	env.clock.now += timedelta(minutes=minutes)
-	remote.forward.process_queue()
-
-
-def test_broken_site_waits_longer_and_longer_and_is_logged_once(env, remote):
+def test_failed_punch_is_not_resent_on_its_own(env, remote):
 	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
 	remote.cls.down = True
 	logs = len(env.db.logs)
 	remote.forward.process_queue()
-	assert remote.cls.calls == 1 and len(env.db.logs) == logs + 1 and "failed" in env.db.logs[-1]["summary"]
-	tries = [remote.cls.calls]
-	for _ in range(30):  # two hours of 4-minute ticks
-		_tick(env, remote, 4)
-		tries.append(remote.cls.calls)
-	assert remote.cls.calls <= 6  # 5, 10, 20, 40, 60 minute waits instead of 30 tries
-	assert len(env.db.logs) == logs + 1  # same error: not written again every try
-	_tick(env, remote, 6 * 60)  # still broken hours later: one reminder
-	assert len(env.db.logs) == logs + 2 and "tries in a row" in env.db.logs[-1]["summary"]
+	assert env.db.queue[0]["status"] == "Failed" and remote.cls.calls == 1 and len(env.db.logs) == logs + 1
+	for _ in range(30):
+		remote.forward.process_queue()
+	assert remote.cls.calls == 1 and env.db.queue[0]["attempts"] == 1 and len(env.db.logs) == logs + 1
+
+
+def test_new_punch_while_site_down_tries_only_itself_and_is_not_logged_again(env, remote):
+	remote.cls.down = True
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
+	logs = len(env.db.logs)
+	_upload(env, "1002\t2026-10-05 08:05:00\t0\t1\n")
+	remote.forward.process_queue()
+	q = {x["pin"]: x for x in env.db.queue}
+	assert q["1001"]["attempts"] == 1 and q["1002"]["status"] == "Failed"
+	assert len([l for l in env.db.logs[logs:] if "failed" in l["summary"]]) == 0  # same failure: logged once
+
+
+def test_daily_retry_sends_failed_and_unmatched_and_says_it_works_again(env, remote):
+	remote.cls.down = True
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
 	remote.cls.down = False
-	_tick(env, remote, 60)
+	remote.forward.retry_waiting()
 	assert env.db.queue[0]["status"] == "Sent" and "works again" in env.db.logs[-1]["summary"]
 
 
-def test_saving_the_settings_tries_again_at_once(env, remote):
-	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+def test_still_broken_is_logged_again_only_after_hours(env, remote):
 	remote.cls.down = True
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
 	remote.forward.process_queue()
-	remote.cls.down = False
-	_tick(env, remote, 1)
-	assert remote.created == []  # still resting
-	env.device.modified = "2026-10-05 09:01:30"  # key fixed and settings saved
-	_tick(env, remote, 1)
-	assert env.db.queue[0]["status"] == "Sent"
-
-
-def test_unmatched_punches_are_retried_every_30_minutes_not_every_tick(env, remote):
-	_upload(env, "2\t2026-10-05 08:02:00\t0\t1\n")
-	remote.forward.process_queue()
-	assert env.db.queue[0]["status"] == "Unmatched" and remote.cls.calls == 1
-	for _ in range(7):  # 28 minutes
-		_tick(env, remote, 4)
-	assert remote.cls.calls == 1
-	_tick(env, remote, 4)
-	assert remote.cls.calls == 2
-
-
-def test_new_punch_is_sent_at_once_even_while_unmatched_ones_wait(env, remote):
-	_upload(env, "2\t2026-10-05 08:02:00\t0\t1\n")
-	remote.forward.process_queue()
-	_upload(env, "1001\t2026-10-05 08:10:00\t0\t1\n")
-	_tick(env, remote, 4)
-	q = {x["pin"]: x for x in env.db.queue}
-	assert q["1001"]["status"] == "Sent" and q["2"]["attempts"] == 1  # the unmatched one was not retried yet
+	logs = len(env.db.logs)
+	env.clock.now += timedelta(hours=1)
+	remote.forward.retry_waiting()
+	assert len(env.db.logs) == logs
+	env.clock.now += timedelta(hours=6)
+	remote.forward.retry_waiting()
+	assert len(env.db.logs) == logs + 1 and "tries in a row" in env.db.logs[-1]["summary"]
 
 
 def test_same_refusal_is_logged_once(env, remote):
@@ -653,7 +640,7 @@ def test_same_refusal_is_logged_once(env, remote):
 	_upload(env, "1002\t2026-10-05 08:00:00\t0\t1\n")
 	remote.forward.process_queue()
 	logs = len(env.db.logs)
-	_tick(env, remote, 30)
+	remote.forward.retry_waiting()
 	assert env.db.queue[0]["status"] == "Failed" and env.db.queue[0]["attempts"] == 2
 	assert len(env.db.logs) == logs  # retried quietly
 
@@ -662,9 +649,9 @@ def test_paused_machine_keeps_queuing_but_sends_nothing(env, remote):
 	env.device.forward_paused = 1
 	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
 	logs = len(env.db.logs)
-	for _ in range(5):
-		_tick(env, remote, 4)
+	remote.forward.process_queue()
+	remote.forward.retry_waiting()
 	assert env.db.queue[0]["status"] == "Pending" and remote.cls.calls == 0 and len(env.db.logs) == logs
 	env.device.forward_paused = 0
-	_tick(env, remote, 4)
+	remote.forward.process_queue()
 	assert env.db.queue[0]["status"] == "Sent"

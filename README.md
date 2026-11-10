@@ -10,7 +10,7 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.7.2.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> **Status: v0.8.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
 > 65 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
@@ -64,8 +64,8 @@ shared bench where this app cannot be installed. In **ADMS Bridge Settings → D
 From then on **every** punch of that machine is kept in **ADMS Bridge Forward Queue** (never as a check-in here) and sent to the other site
 as an Employee Checkin, matched by **that** site's *Employee → Attendance Device ID*. Sending runs right after each upload and again every few minutes.
 
-- If the other site is down or the key is wrong, rows stay *Failed* and are retried; nothing is lost. The machine is then left alone for 5, 10, 20, 40 and then 60 minutes between tries (not every ~4-minute scheduler tick), and the failure is logged once, then only every 6 hours while it lasts. Saving ADMS Bridge Settings (e.g. after fixing the key) tries again at once (v0.7.2).
-- A punch whose ID matches nobody there stays *Unmatched* and is retried every 30 minutes for 7 days, so adding the ID afterwards still brings it in. A refused check-in is retried the same way and logged only once.
+- Like a local import, each punch is tried **once**, right after the machine sends it; there is no 4-minute loop. If the other site is down or the key is wrong, the row stays *Failed* and nothing is lost; the failure is logged once (then only every 6 hours while it lasts) (v0.8).
+- *Failed* and *Unmatched* punches (ID matches nobody there) are tried again **once a day** for 7 days, and **at once when ADMS Bridge Settings is saved** — so after fixing the key or adding the ID over there, just save the settings.
 - **Pause Sending** on the machine row keeps queuing its punches but sends nothing until it is unticked — use it instead of breaking the key (v0.7.2).
 - A punch already on the other site (same employee within *Ignore Repeat Punch Within*) is not sent twice.
 - The API user on the other site also needs **Write on the permission level of Employee Checkin's *Time* field** (if that field is on level 1), otherwise Frappe silently saves "now" instead of the punch time. The app checks the saved time and writes a **TIME CHANGED** warning to ADMS Bridge Log if that happens (v0.7.1).
