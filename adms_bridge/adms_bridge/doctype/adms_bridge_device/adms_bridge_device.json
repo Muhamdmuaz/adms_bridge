@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-11-10 17:40:00.000000",
+ "modified": "2026-11-11 19:40:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -25,6 +25,9 @@
   "forward_to_site",
   "forward_only_unmatched",
   "forward_paused",
+  "section_break_push",
+  "push_employees",
+  "push_remove_users",
   "forward_api_key",
   "forward_api_secret"
  ],
@@ -99,6 +102,26 @@
    "fieldname": "forward_paused",
    "fieldtype": "Check",
    "label": "Pause Sending"
+  },
+  {
+   "fieldname": "section_break_push",
+   "fieldtype": "Section Break",
+   "label": "Users On The Machine"
+  },
+  {
+   "default": "0",
+   "fieldname": "push_employees",
+   "fieldtype": "Check",
+   "label": "Push Employees to Machine",
+   "description": "Ticked: an Employee saved here with an Attendance Device ID (and Active) is added to / renamed on this machine within a minute. Fingerprint or face is still enrolled once at the machine."
+  },
+  {
+   "default": "0",
+   "depends_on": "push_employees",
+   "fieldname": "push_remove_users",
+   "fieldtype": "Check",
+   "label": "Also Remove Users From Machine",
+   "description": "Ticked: when an Employee's ID is cleared/changed, they are no longer Active, or deleted, their user (and fingerprints) is removed from this machine. Leave off on a machine shared with another site."
   },
   {
    "fieldname": "forward_api_key",

@@ -19,5 +19,13 @@ scheduler_events = {
 		"adms_bridge.adms.handler.clear_old_logs",
 		"adms_bridge.adms.forward.clear_old_queue",
 		"adms_bridge.adms.forward.retry_waiting",
+		"adms_bridge.adms.commands.clear_old",
 	],
+}
+
+doc_events = {
+	"Employee": {
+		"on_update": "adms_bridge.adms.commands.employee_changed",
+		"on_trash": "adms_bridge.adms.commands.employee_deleted",
+	},
 }

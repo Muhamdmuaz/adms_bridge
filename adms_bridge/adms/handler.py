@@ -10,7 +10,7 @@ from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 from werkzeug.exceptions import HTTPException
 from werkzeug.wrappers import Response
 
-from adms_bridge.adms import forward, protocol
+from adms_bridge.adms import commands, forward, protocol
 from adms_bridge.adms.checkins import MAX_LISTED, import_punches
 
 PREFIX = "/iclock/"
@@ -68,6 +68,13 @@ def _serve(request) -> tuple[str, int]:
 		_receive_attlog(request, settings, device, sn, label)
 
 	_touch_device(settings, device)  # only reached after the upload (if any) was fully processed
+
+	if action == "getrequest":  # "any commands for me?": users to add / remove (v0.9)
+		return commands.pending_for(device.serial_number.strip()) or protocol.OK, 200
+	if action == "devicecmd" and request.method == "POST":
+		result = commands.record_results(device.serial_number.strip(), request.get_data(as_text=True) or "")
+		if result["failed"]:
+			_log("Warning", f"Machine refused {result['failed']} user command(s)", sn, request.get_data(as_text=True)[:2000])
 	return protocol.OK, 200
 
 

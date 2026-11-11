@@ -32,6 +32,7 @@ class FakeDB:
 		self.checkins, self.logs, self.commits, self.rollbacks, self.queries = [], [], 0, 0, 0
 		self.device_rows = []
 		self.queue = []
+		self.commands = []
 		self.shift_sync = {"Day": None, "Night": None}  # Shift Types with auto attendance
 		self.shift_updates = 0
 
@@ -50,6 +51,9 @@ class FakeDB:
 	def set_value(self, doctype, name, field, value=None, update_modified=True):
 		if doctype == "ADMS Bridge Forward Queue":
 			next(q for q in self.queue if q["name"] == name).update(field)
+			return
+		if doctype == "ADMS Bridge Device Command":
+			next(c for c in self.commands if str(c["name"]) == str(name)).update(field)
 			return
 		if doctype == "Shift Type":
 			assert name == {"enable_auto_attendance": 1} and field == "last_sync_of_checkin"
@@ -77,9 +81,11 @@ def env(monkeypatch):
 
 	class Doc(types.SimpleNamespace):
 		def insert(self, **kw):
-			target = {"ADMS Bridge Log": db.logs, "ADMS Bridge Forward Queue": db.queue}.get(self.doctype, db.checkins)
+			target = {"ADMS Bridge Log": db.logs, "ADMS Bridge Forward Queue": db.queue, "ADMS Bridge Device Command": db.commands}.get(self.doctype, db.checkins)
 			if self.doctype == "ADMS Bridge Forward Queue":
 				self.name = f"Q{len(db.queue) + 1}"
+			if self.doctype == "ADMS Bridge Device Command":
+				self.name, self.attempts, self.sent_on = len(db.commands) + 1, 0, None
 			target.append(dict(vars(self)))
 			return self
 
@@ -93,6 +99,16 @@ def env(monkeypatch):
 		if doctype == "ADMS Bridge Forward Queue":
 			lo, hi = filters["punch_time"][1]
 			return [Row(pin=q["pin"], punch_time=q["punch_time"]) for q in db.queue if q["device_sn"] == filters["device_sn"] and lo <= q["punch_time"] <= hi]
+		if doctype == "ADMS Bridge Device Command":
+			def keep(c):
+				for k, v in filters.items():
+					want = v[1] if isinstance(v, list) else [v]
+					if str(c.get(k)) not in [str(x) for x in want]:
+						return False
+				return True
+			return [Row(**c) for c in db.commands if keep(c)]
+		if doctype == "Employee" and filters and filters.get("status") == "Active":
+			return [Row(name="EMP-0001", employee_name="Ali", attendance_device_id="007"), Row(name="EMP-0002", employee_name="Bilal", attendance_device_id="8")]
 		if doctype == "Employee":
 			return [Row(name="EMP-0001", attendance_device_id="007"), Row(name="EMP-0002", attendance_device_id="8")]
 		assert doctype == "Employee Checkin"
@@ -112,6 +128,10 @@ def env(monkeypatch):
 	fake.enqueued = []
 	fake.enqueue = lambda method, **kw: fake.enqueued.append(method)
 	fake.get_traceback = lambda: "tb"
+	fake.whitelist = lambda *a, **k: (a[0] if a and callable(a[0]) else (lambda f: f))
+	fake.only_for = lambda *a, **k: None
+	def _throw(msg, *a, **k): raise Exception(msg)
+	fake.throw = _throw
 
 	class FakeCache(dict):
 		def get_value(self, key): return self.get(key)
@@ -655,3 +675,76 @@ def test_paused_machine_keeps_queuing_but_sends_nothing(env, remote):
 	env.device.forward_paused = 0
 	remote.forward.process_queue()
 	assert env.db.queue[0]["status"] == "Sent"
+
+
+# ---- v0.9: users go from the ERP to the machine (getrequest commands) ----
+
+class Emp(Row):
+	def __init__(self, before=None, **kw):
+		super().__init__(**kw)
+		self._before = before
+	def get_doc_before_save(self):
+		return self._before
+
+
+def test_no_push_device_means_no_commands(env):
+	cmd = env.handler.commands
+	cmd.employee_changed(Emp(name="EMP-9", employee_name="Haq Nawaz", attendance_device_id="46", status="Active"))
+	assert env.db.commands == []
+	status, text = env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert (status, text) == (200, "OK\n")
+
+
+def test_new_employee_is_sent_to_the_machine_and_confirmed(env):
+	env.device.push_employees = 1
+	cmd = env.handler.commands
+	cmd.employee_changed(Emp(name="EMP-9", employee_name="Haq Nawaz", attendance_device_id="046", status="Active"))
+	cmd.employee_changed(Emp(name="EMP-9", employee_name="Haq Nawaz", attendance_device_id="046", status="Active"))  # saved twice
+	assert len(env.db.commands) == 1
+	status, text = env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert text == "C:1:DATA UPDATE USERINFO PIN=46\tName=Haq Nawaz\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0\n"
+	assert env.db.commands[0]["status"] == "Sent"
+	status, text = env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert text == "OK\n"  # not sent twice while waiting for the answer
+	env.call("POST", "/iclock/devicecmd?SN=SN-1", "ID=1&Return=0&CMD=DATA\n")
+	assert env.db.commands[0]["status"] == "Done"
+
+
+def test_unanswered_command_is_resent_then_given_up(env):
+	env.device.push_employees = 1
+	env.handler.commands.employee_changed(Emp(name="EMP-9", employee_name="X", attendance_device_id="46", status="Active"))
+	for _ in range(3):
+		assert env.call("GET", "/iclock/getrequest?SN=SN-1")[1].startswith("C:1:")
+		env.clock.now += timedelta(minutes=11)
+	assert env.call("GET", "/iclock/getrequest?SN=SN-1")[1] == "OK\n"
+	assert env.db.commands[0]["status"] == "Failed"
+
+
+def test_refused_command_is_failed_and_logged(env):
+	env.device.push_employees = 1
+	env.handler.commands.employee_changed(Emp(name="EMP-9", employee_name="X", attendance_device_id="46", status="Active"))
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	env.call("POST", "/iclock/devicecmd?SN=SN-1", "ID=1&Return=-1002&CMD=DATA\n")
+	assert env.db.commands[0]["status"] == "Failed" and "refused" in env.db.logs[-1]["summary"]
+
+
+def test_rename_and_leaving(env):
+	env.device.push_employees = 1
+	cmd = env.handler.commands
+	old = Row(employee_name="Haq", attendance_device_id="46", status="Active")
+	cmd.employee_changed(Emp(before=old, name="EMP-9", employee_name="Haq", attendance_device_id="46", status="Active"))
+	assert env.db.commands == []  # nothing changed
+	cmd.employee_changed(Emp(before=old, name="EMP-9", employee_name="Haq Nawaz", attendance_device_id="46", status="Active"))
+	assert "Name=Haq Nawaz" in env.db.commands[-1]["command"]
+	n = len(env.db.commands)
+	cmd.employee_changed(Emp(before=old, name="EMP-9", employee_name="Haq", attendance_device_id="46", status="Left"))
+	assert len(env.db.commands) == n  # removing is off by default (shared machines keep fingerprints)
+	env.device.push_remove_users = 1
+	cmd.employee_changed(Emp(before=old, name="EMP-9", employee_name="Haq", attendance_device_id="46", status="Left"))
+	assert env.db.commands[-1]["command"] == "DATA DELETE USERINFO PIN=46"
+
+
+def test_push_all_employees(env):
+	env.device.push_employees = 1
+	out = env.handler.commands.push_all_employees()
+	assert out["queued"] == 2 and {c["pin"] for c in env.db.commands} == {"7", "8"}
