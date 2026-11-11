@@ -70,6 +70,7 @@ def _serve(request) -> tuple[str, int]:
 	_touch_device(settings, device)  # only reached after the upload (if any) was fully processed
 
 	if action == "getrequest":  # "any commands for me?": users to add / remove (v0.9)
+		commands.maybe_pull(device)  # the other site's Machine Commands, now and then (v0.12)
 		return commands.pending_for(device.serial_number.strip()) or protocol.OK, 200
 	if action == "devicecmd" and request.method == "POST":
 		result = commands.record_results(device.serial_number.strip(), request.get_data(as_text=True) or "")

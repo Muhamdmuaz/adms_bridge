@@ -86,6 +86,7 @@ def env(monkeypatch):
 				self.name = f"Q{len(db.queue) + 1}"
 			if self.doctype == "ADMS Bridge Device Command":
 				self.name, self.attempts, self.sent_on = len(db.commands) + 1, 0, None
+				self.remote_reported = 0
 			target.append(dict(vars(self)))
 			return self
 
@@ -102,6 +103,10 @@ def env(monkeypatch):
 		if doctype == "ADMS Bridge Device Command":
 			def keep(c):
 				for k, v in filters.items():
+					if v == ["is", "set"]:
+						if not c.get(k):
+							return False
+						continue
 					want = v[1] if isinstance(v, list) else [v]
 					if str(c.get(k)) not in [str(x) for x in want]:
 						return False
@@ -458,6 +463,14 @@ class FakeRemote:
 				out.setdefault(emp, []).append(t)
 		return out
 
+	def pending_machine_commands(self):
+		return [dict(m) for m in FakeRemote.mc if m["status"] == "Pending"]
+
+	def update_machine_command(self, name, values):
+		if FakeRemote.put_down:
+			raise ConnectionError("site unreachable")
+		next(m for m in FakeRemote.mc if m["name"] == name).update(values)
+
 	def create_checkin(self, employee, when, device_id):
 		if employee == "HR-EMP-2" and FakeRemote.refuse_2:
 			raise FakeRemote.refused("Employee HR-EMP-2 is not active")
@@ -472,6 +485,7 @@ def remote(env):
 	forward = importlib.import_module("adms_bridge.adms.forward")
 	FakeRemote.created, FakeRemote.down, FakeRemote.refuse_2, FakeRemote.saves_now = [], False, False, False
 	FakeRemote.calls = 0
+	FakeRemote.mc, FakeRemote.put_down = [], False
 	FakeRemote.employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
 	FakeRemote.refused = forward.RemoteRefused
 	forward.RemoteSite = FakeRemote
@@ -824,3 +838,57 @@ def test_unknown_site_or_role_is_refused(env):
 	env.fake.roles = ["Employee"]
 	with pytest.raises(Exception):
 		call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")
+
+
+# ---- v0.12: the other site's "Machine Command" rows ----
+
+def _mc_env(env, remote):
+	env.device.accept_remote_employees = 1
+	env.device.remote_poll_minutes = 10
+	remote.cls.mc = [
+		{"name": "MC-00001", "employee": "HR-EMP-00045", "employee_name": "Syed Ahsan Shah", "device_pin": "45", "action": "Add", "device_sn": "", "status": "Pending"},
+		{"name": "MC-00002", "employee": "HR-EMP-00014", "employee_name": "Saeed", "device_pin": "114", "action": "Remove", "device_sn": "", "status": "Pending"},
+		{"name": "MC-00003", "employee": "HR-EMP-00099", "employee_name": "X", "device_pin": "8", "action": "Add", "device_sn": "", "status": "Pending"},
+	]
+	return env.handler.commands
+
+
+def test_machine_commands_are_taken_once_sent_and_answered(env, remote):
+	cmd = _mc_env(env, remote)
+	cmd.pull_remote_commands()
+	mc = {m["name"]: m for m in remote.cls.mc}
+	assert mc["MC-00001"]["status"] == "Sent" and mc["MC-00001"]["device_sn"] == "SN-1"
+	assert mc["MC-00003"]["status"] == "Failed" and "belongs to employee EMP-0002" in mc["MC-00003"]["result"]
+	assert [c["command"].split("\t")[0] for c in env.db.commands] == [
+		"DATA UPDATE USERINFO PIN=45", "DATA DELETE USERINFO PIN=114", "DATA DELETE FINGERTMP PIN=114", "DATA DELETE BIODATA PIN=114"]
+	cmd.pull_remote_commands()  # nothing Pending any more there, nothing doubled here
+	assert len(env.db.commands) == 4
+	text = env.call("GET", "/iclock/getrequest?SN=SN-1")[1]
+	assert text.count("C:") == 4
+	env.call("POST", "/iclock/devicecmd?SN=SN-1", "ID=1&Return=0&CMD=DATA\nID=2&Return=0&CMD=DATA\nID=3&Return=-1&CMD=DATA\nID=4&Return=-1&CMD=DATA\n")
+	assert not any("refused" in l["summary"] for l in env.db.logs)  # optional biometric deletes may fail quietly
+	cmd.report_remote()
+	assert mc["MC-00001"]["status"] == "Done" and mc["MC-00001"]["result"] == "OK" and mc["MC-00002"]["status"] == "Done"
+
+
+def test_answer_that_could_not_reach_the_other_site_is_sent_on_the_next_pull(env, remote):
+	cmd = _mc_env(env, remote)
+	cmd.pull_remote_commands()
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	env.call("POST", "/iclock/devicecmd?SN=SN-1", "ID=1&Return=0&CMD=DATA\n")
+	remote.cls.put_down = True
+	cmd.report_remote()
+	assert remote.cls.mc[0]["status"] == "Sent"
+	remote.cls.put_down = False
+	cmd.pull_remote_commands()
+	assert remote.cls.mc[0]["status"] == "Done"
+
+
+def test_pull_is_throttled_by_the_machine_polls(env, remote):
+	_mc_env(env, remote)
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert env.fake.enqueued.count("adms_bridge.adms.commands.pull_remote_commands") == 1
+	env.clock.now += timedelta(minutes=11)
+	env.call("GET", "/iclock/getrequest?SN=SN-1")
+	assert env.fake.enqueued.count("adms_bridge.adms.commands.pull_remote_commands") == 2

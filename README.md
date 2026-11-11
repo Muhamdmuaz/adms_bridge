@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.11.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 78 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
+> **Status: v0.12.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 81 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -193,3 +193,23 @@ may also remove users, **Other Site May Remove Users**. Then on the OTHER site a
 Saving an Employee there then adds / renames / (if allowed) removes them on the machine within about a minute.
 An ID that belongs to an Active employee of this site is never added or removed by the other site; that is logged
 as a Warning instead.
+
+
+## The other site's "Machine Command" doctype (v0.12)
+
+If the other site keeps a **Machine Command** doctype (fields `employee`, `employee_name`, `device_pin`,
+`action` = Add/Remove, `status` = Pending/Sent/Done/Failed, `device_sn`, `sent_on`, `done_on`, `result`), the bridge
+takes its Pending rows and carries them out:
+
+- When: on the machine's own poll, at most every **Check Other Site For Machine Commands Every (Minutes)** (default 10,
+  0 = off), and at once when that site's Webhook (Machine Command, after_insert) POSTs to
+  `/api/method/adms_bridge.adms.commands.pull_now` with `{"site": "<its url>"}` (user with role ADMS Bridge Remote).
+  The webhook is only a trigger: the rows are always read from that site with the forwarding API key.
+- Each row is taken once (remembered in ADMS Bridge Device Command), marked **Sent** there with the machine serial,
+  then **Done** (result `OK`) or **Failed** (result `Return=<code>`) when the machine answers. An answer that could not be
+  written back is retried on the next pull.
+- Remove also sends `DATA DELETE FINGERTMP` / `DATA DELETE BIODATA` for the PIN; firmware that does not know them may refuse
+  those quietly.
+- An ID that belongs to an Active employee of this site is refused (row marked Failed with the reason).
+- Needs **Accept Employees From Other Site** on the machine row and, on the other site, Read + Write on Machine Command for
+  the forwarding API user.

@@ -15,12 +15,17 @@ may carry commands, one per line, "C:<id>:<command>". The machine runs them and 
   on the machine too, with a plain Frappe Webhook on its Employee calling `remote_employee` here. Needs
   "Accept Employees From Other Site" on the machine row; removing needs "Other Site May Remove Users".
   An ID that belongs to an Active employee of THIS site is never touched by the other site.
+- v0.12: the other site may instead keep a "Machine Command" doctype (Add / Remove requests made with
+  buttons there). The bridge pulls its Pending rows (every N minutes while the machine is online, and at
+  once when that site's Webhook calls `pull_now`), queues them for the machine, and writes Sent / Done /
+  Failed back to that row. Each row is taken once; IDs of this site's Active employees are refused.
 """
 from urllib.parse import parse_qs
 
 import frappe
 from frappe.utils import add_days, add_to_date, cint, get_datetime, now_datetime
 
+from adms_bridge.adms import forward
 from adms_bridge.adms.protocol import normalize_pin
 
 COMMAND = "ADMS Bridge Device Command"
@@ -33,7 +38,7 @@ KEEP_DAYS = 30
 
 
 def user_command(pin: str, name: str) -> str:
-	clean = " ".join((name or "").replace("\t", " ").split())[:NAME_LIMIT]
+	clean = " ".join((name or "").replace("\t", " ").encode("ascii", "ignore").decode().split())[:NAME_LIMIT]
 	return f"DATA UPDATE USERINFO PIN={pin}\tName={clean}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0"
 
 
@@ -53,10 +58,16 @@ def _push_devices(serial_number=None) -> list:
 	return rows
 
 
-def queue(device, command: str, *, employee=None, pin=None, action="Add / Update", source_site=None, remote_employee=None) -> bool:
-	"""Queue one command for one machine. Skipped when the same command is already waiting there."""
+def queue(
+	device, command: str, *, employee=None, pin=None, action="Add / Update", source_site=None, remote_employee=None,
+	remote_command=None, optional=0,
+) -> bool:
+	"""Queue one command for one machine. Skipped when the same command is already waiting there
+	(except for a row of the other site's Machine Command, which must get its own answer)."""
 	sn = device.serial_number.strip()
-	if frappe.get_all(COMMAND, filters={"device_sn": sn, "command": command, "status": "Pending"}, limit_page_length=1):
+	if not remote_command and frappe.get_all(
+		COMMAND, filters={"device_sn": sn, "command": command, "status": "Pending"}, limit_page_length=1
+	):
 		return False
 	frappe.get_doc(
 		{
@@ -70,6 +81,8 @@ def queue(device, command: str, *, employee=None, pin=None, action="Add / Update
 			"status": "Pending",
 			"source_site": source_site,
 			"remote_employee": remote_employee,
+			"remote_command": remote_command,
+			"optional": optional,
 		}
 	).insert(ignore_permissions=True)
 	return True
@@ -238,14 +251,18 @@ def pending_for(sn: str) -> str:
 
 
 def record_results(sn: str, body: str) -> dict:
-	"""devicecmd: mark each answered command Done or Failed."""
+	"""devicecmd: mark each answered command Done or Failed (and tell the other site about its own rows)."""
 	summary = {"done": 0, "failed": 0}
+	report = []
 	for line in (body or "").splitlines():
 		values = {k: v[0] for k, v in parse_qs(line.strip()).items()}
 		cmd_id, ret = values.get("ID"), values.get("Return")
 		if not cmd_id or ret is None:
 			continue
-		if not frappe.get_all(COMMAND, filters={"name": cmd_id, "device_sn": sn}, limit_page_length=1):
+		rows = frappe.get_all(
+			COMMAND, filters={"name": cmd_id, "device_sn": sn}, fields=["name", "optional", "remote_command"], limit_page_length=1
+		)
+		if not rows:
 			continue
 		ok = cint(ret) >= 0
 		frappe.db.set_value(
@@ -254,8 +271,173 @@ def record_results(sn: str, body: str) -> dict:
 			{"status": "Done" if ok else "Failed", "result": f"Return={ret}", "done_on": now_datetime()},
 			update_modified=False,
 		)
-		summary["done" if ok else "failed"] += 1
+		if rows[0].get("remote_command"):
+			report.append(rows[0].name)
+		if not cint(rows[0].get("optional")):  # optional = "also delete biometrics": not every firmware knows it
+			summary["done" if ok else "failed"] += 1
+	if report:
+		frappe.enqueue("adms_bridge.adms.commands.report_remote", queue="short", enqueue_after_commit=True, names=report)
 	return summary
+
+
+# ---- v0.12: the other site's "Machine Command" doctype ----
+
+def _accepting_devices() -> list:
+	settings = frappe.get_cached_doc(SETTINGS)
+	return [
+		r
+		for r in settings.get("devices") or []
+		if cint(r.get("enabled"))
+		and cint(r.get("accept_remote_employees"))
+		and (r.get("forward_to_site") or "").strip()
+		and (r.serial_number or "").strip()
+	]
+
+
+def _ours() -> dict:
+	return {
+		normalize_pin(e.attendance_device_id): e.name
+		for e in frappe.get_all(
+			"Employee",
+			filters={"status": "Active", "attendance_device_id": ["is", "set"]},
+			fields=["name", "attendance_device_id"],
+			limit_page_length=0,
+		)
+	}
+
+
+def _cache():
+	cache = frappe.cache
+	return cache if hasattr(cache, "get_value") else cache()
+
+
+def maybe_pull(device):
+	"""On the machine's getrequest: at most every "Check Other Site ... Every (Minutes)", fetch the other
+	site's Pending Machine Commands in the background. Nothing runs while the machine is offline."""
+	minutes = cint(device.get("remote_poll_minutes"))
+	if not minutes or not cint(device.get("accept_remote_employees")) or not (device.get("forward_to_site") or "").strip():
+		return
+	key = f"adms_bridge:pull:{device.serial_number.strip().lower()}"
+	now = now_datetime()
+	due = _cache().get_value(key)
+	if due and now < get_datetime(due):
+		return
+	_cache().set_value(key, add_to_date(now, minutes=minutes), expires_in_sec=minutes * 120)
+	frappe.enqueue(
+		"adms_bridge.adms.commands.pull_remote_commands",
+		queue="short",
+		enqueue_after_commit=True,
+		job_id=f"adms_bridge_pull_{_site(device.forward_to_site)}",
+		deduplicate=True,
+		site=device.forward_to_site,
+	)
+
+
+@frappe.whitelist(methods=["POST"])
+def pull_now(site=None) -> dict:
+	"""Webhook from the other site (Machine Command after_insert): fetch its Pending commands now.
+	Only a trigger: what to do is read from that site with this site's own key, not taken from the call."""
+	if not set(frappe.get_roles()) & {REMOTE_ROLE, "System Manager"}:
+		frappe.throw("Not permitted", frappe.PermissionError)
+	frappe.enqueue(
+		"adms_bridge.adms.commands.pull_remote_commands",
+		queue="short",
+		enqueue_after_commit=True,
+		job_id=f"adms_bridge_pull_{_site(site)}",
+		deduplicate=True,
+		site=site,
+	)
+	return {"queued": True}
+
+
+def pull_remote_commands(site=None):
+	"""Take every Pending Machine Command of the other site(s) once: queue it for the machine, mark it Sent there."""
+	target = _site(site)
+	by_site: dict[str, list] = {}
+	for device in _accepting_devices():
+		if not target or _site(device.forward_to_site) == target:
+			by_site.setdefault(_site(device.forward_to_site), []).append(device)
+	for site_key, devices in by_site.items():
+		try:
+			remote = forward.RemoteSite(devices[0])
+			rows = remote.pending_machine_commands()
+		except Exception:
+			continue  # other site unreachable: its rows stay Pending there and are taken next time
+		ours = _ours()
+		for mc in rows:
+			try:
+				_take(remote, site_key, devices, mc, ours)
+			except Exception:
+				frappe.db.rollback()
+				continue
+			frappe.db.commit()
+		report_remote(site=site_key, remote=remote)
+
+
+def _take(remote, site_key, devices, mc, ours):
+	name = mc.get("name")
+	taken = frappe.get_all(COMMAND, filters={"remote_command": name, "source_site": site_key}, fields=["name"], limit_page_length=1)
+	if taken:  # taken before, but "Sent" may not have reached that site: say it again
+		remote.update_machine_command(name, {"status": "Sent"})
+		return
+	pin = normalize_pin(mc.get("device_pin")) if mc.get("device_pin") else ""
+	action = (mc.get("action") or "").strip()
+	wanted = (mc.get("device_sn") or "").strip().lower()
+	device = next((d for d in devices if d.serial_number.strip().lower() == wanted), None) if wanted else devices[0]
+	if not pin:
+		problem = "No machine ID (device_pin)"
+	elif action not in ("Add", "Remove"):
+		problem = f"Unknown action {action!r} (use Add or Remove)"
+	elif device is None:
+		problem = f"Machine {mc.get('device_sn')} is not linked to this bridge"
+	elif pin in ours:
+		problem = f"ID {pin} belongs to employee {ours[pin]} of the bridge site; choose another ID"
+	else:
+		problem = None
+	if problem:
+		remote.update_machine_command(name, {"status": "Failed", "result": problem, "done_on": str(now_datetime())[:19]})
+		return
+	common = dict(pin=pin, source_site=site_key, remote_employee=mc.get("employee"))
+	if action == "Add":
+		queue(device, user_command(pin, mc.get("employee_name")), action="Add / Update", remote_command=name, **common)
+	else:
+		queue(device, delete_command(pin), action="Remove", remote_command=name, **common)
+		for extra in (f"DATA DELETE FINGERTMP PIN={pin}", f"DATA DELETE BIODATA PIN={pin}"):
+			queue(device, extra, action="Remove", optional=1, **common)
+	remote.update_machine_command(
+		name, {"status": "Sent", "sent_on": str(now_datetime())[:19], "device_sn": device.serial_number.strip()}
+	)
+
+
+def report_remote(names=None, site=None, remote=None):
+	"""Write Done / Failed back to the other site's Machine Command rows (retried on every pull until it lands)."""
+	filters = {"status": ["in", ["Done", "Failed"]], "remote_reported": 0, "remote_command": ["is", "set"]}
+	if names:
+		filters["name"] = ["in", names]
+	if site:
+		filters["source_site"] = site
+	rows = frappe.get_all(
+		COMMAND, filters=filters, fields=["name", "status", "result", "done_on", "remote_command", "source_site"], limit_page_length=0
+	)
+	devices = {_site(d.forward_to_site): d for d in _accepting_devices()}
+	clients = {site: remote} if (site and remote) else {}
+	for row in rows:
+		try:
+			client = clients.get(row.source_site)
+			if client is None:
+				client = clients[row.source_site] = forward.RemoteSite(devices[row.source_site])
+			client.update_machine_command(
+				row.remote_command,
+				{
+					"status": row.status,
+					"done_on": str(row.done_on or now_datetime())[:19],
+					"result": "OK" if row.status == "Done" else (row.result or "Failed"),
+				},
+			)
+		except Exception:
+			continue
+		frappe.db.set_value(COMMAND, row.name, {"remote_reported": 1}, update_modified=False)
+	frappe.db.commit()
 
 
 def clear_old():

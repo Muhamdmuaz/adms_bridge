@@ -1,6 +1,6 @@
 {
  "creation": "2026-11-11 19:40:00.000000",
- "modified": "2026-11-11 21:00:00.000000",
+ "modified": "2026-11-11 22:30:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -23,6 +23,9 @@
   "pin",
   "source_site",
   "remote_employee",
+  "remote_command",
+  "remote_reported",
+  "optional",
   "column_break_1",
   "device_sn",
   "device_name",
@@ -76,6 +79,26 @@
    "fieldtype": "Data",
    "label": "Employee There",
    "in_list_view": 1
+  },
+  {
+   "fieldname": "remote_command",
+   "fieldtype": "Data",
+   "label": "Machine Command There",
+   "in_standard_filter": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "remote_reported",
+   "fieldtype": "Check",
+   "label": "Answer Sent To Other Site",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "optional",
+   "fieldtype": "Check",
+   "label": "Optional (firmware may not support)",
+   "read_only": 1
   },
   {
    "fieldname": "column_break_1",

@@ -362,6 +362,18 @@ class RemoteSite:
 			out.append((None, f"Could not check the create / Time permissions (send one punch and look for 'TIME CHANGED' in ADMS Bridge Log): {str(exc)[:150]}"))
 		return out
 
+	def pending_machine_commands(self) -> list:
+		"""Rows of the other site's "Machine Command" doctype waiting for the machine (v0.12)."""
+		return self._get(
+			"Machine Command", [["status", "=", "Pending"]], ["name", "employee", "employee_name", "device_pin", "action", "device_sn"]
+		)
+
+	def update_machine_command(self, name, values):
+		from urllib.parse import quote
+
+		resp = self.session.put(f"{self.base}/api/resource/Machine%20Command/{quote(name)}", json=values, timeout=TIMEOUT)
+		resp.raise_for_status()
+
 	def _get(self, doctype, filters, fields):
 		resp = self.session.get(
 			f"{self.base}/api/resource/{doctype}",

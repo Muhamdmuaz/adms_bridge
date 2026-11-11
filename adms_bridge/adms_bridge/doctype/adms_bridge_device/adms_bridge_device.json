@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-11-11 21:00:00.000000",
+ "modified": "2026-11-11 22:30:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -31,6 +31,7 @@
   "push_remove_users",
   "accept_remote_employees",
   "remote_remove_users",
+  "remote_poll_minutes",
   "forward_api_key",
   "forward_api_secret"
  ],
@@ -148,6 +149,14 @@
    "fieldtype": "Check",
    "label": "Other Site May Remove Users",
    "description": "Also remove the other site's employee from the machine (with fingerprints) when their ID is cleared/changed, they are no longer Active, or deleted there."
+  },
+  {
+   "default": "10",
+   "depends_on": "accept_remote_employees",
+   "fieldname": "remote_poll_minutes",
+   "fieldtype": "Int",
+   "label": "Check Other Site For Machine Commands Every (Minutes)",
+   "description": "Reads the other site's Pending Machine Command rows this often while the machine is online (one small request). 0 = only when that site's Webhook calls pull_now."
   },
   {
    "fieldname": "forward_api_key",
