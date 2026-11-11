@@ -748,3 +748,25 @@ def test_push_all_employees(env):
 	env.device.push_employees = 1
 	out = env.handler.commands.push_all_employees()
 	assert out["queued"] == 2 and {c["pin"] for c in env.db.commands} == {"7", "8"}
+
+
+# ---- v0.10: retry days option + Test Connection ----
+
+def test_retry_days_zero_means_no_daily_retry_but_saving_settings_still_sends(env, remote):
+	env.settings.forward_retry_days = 0
+	remote.cls.down = True
+	_upload(env, "1001\t2026-10-05 08:01:00\t0\t1\n")
+	remote.forward.process_queue()
+	remote.cls.down = False
+	remote.forward.retry_waiting()
+	assert env.db.queue[0]["status"] == "Failed"
+	remote.forward.process_queue(include_failed=True)  # what saving the settings does
+	assert env.db.queue[0]["status"] == "Sent"
+
+
+def test_test_connection_reports_what_the_other_site_says(env, remote):
+	remote.cls.check = lambda self: [(True, "Connected"), (False, "no Write on Level 1")]
+	out = remote.forward.test_connection("SN-1")
+	assert out["ok"] is False and out["lines"][1] == [False, "no Write on Level 1"]
+	env.device.forward_to_site = ""
+	assert remote.forward.test_connection("SN-1")["ok"] is False

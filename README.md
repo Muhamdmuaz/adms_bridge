@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.9.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 71 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
+> **Status: v0.10.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 73 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -167,3 +167,13 @@ row in **ADMS Bridge Device Command** as *Done* or *Failed*; an unanswered comma
   off on a machine shared with another site.
 - First fill / re-sync: call `adms_bridge.adms.commands.push_all_employees` (System Manager), optionally
   with `serial_number`.
+
+
+## Check the other site before forwarding (v0.10)
+
+- **Test Connection To Other Site** (button on the machine row; save first) logs in to the other site with the saved
+  key and checks, without creating anything: login, Read on Employee, Read on Employee Checkin with its Time, Create on
+  Employee Checkin, and Write on the permission level of the Time field. Anything missing is named together with the
+  exact permission to add on that site.
+- **Retry Failed Punches For (Days)** (default 7): how long a failed / unmatched punch is retried once a day.
+  0 = never on its own; it is still sent when the settings are saved.

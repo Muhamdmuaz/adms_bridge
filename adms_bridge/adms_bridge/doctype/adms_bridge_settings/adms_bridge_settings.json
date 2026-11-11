@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-10-02 12:00:00.000000",
+ "modified": "2026-11-11 20:30:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -24,6 +24,7 @@
   "log_type_mode",
   "ignore_repeat_seconds",
   "time_offset_minutes",
+  "forward_retry_days",
   "round_section",
   "round_rules",
   "diagnostics_section",
@@ -89,6 +90,13 @@
    "label": "Time Offset (Minutes)",
    "default": "0",
    "description": "Added to the device time before saving. Use only if the device clock differs from the site time zone."
+  },
+  {
+   "default": "7",
+   "fieldname": "forward_retry_days",
+   "fieldtype": "Int",
+   "label": "Retry Failed Punches For (Days)",
+   "description": "Forwarding to another site: a punch that failed or matched nobody there is tried again once a day for this many days. 0 = never on its own (it is still sent when these settings are saved)."
   },
   {
    "fieldname": "round_section",

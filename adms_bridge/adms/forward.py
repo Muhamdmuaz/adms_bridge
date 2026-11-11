@@ -91,15 +91,23 @@ def kick(include_failed=False):
 	)
 
 
+def retry_days() -> int:
+	"""How many days a failed / unmatched punch is retried once a day ("Retry Failed Punches For (Days)").
+	0 = never on its own; it then goes only when ADMS Bridge Settings is saved."""
+	value = frappe.get_cached_doc(SETTINGS).get("forward_retry_days")
+	return RETRY_DAYS if value in (None, "") else max(cint(value), 0)
+
+
 def retry_waiting():
-	"""Daily: one more try for punches that failed or matched nobody (for RETRY_DAYS)."""
-	process_queue(include_failed=True)
+	"""Daily: one more try for punches that failed or matched nobody (for retry_days())."""
+	if retry_days():
+		process_queue(include_failed=True)
 
 
 def process_queue(include_failed=False):
 	"""Background job: push waiting punches to their site. Never-tried ones only, unless include_failed."""
 	now = now_datetime()
-	since = add_days(now, -RETRY_DAYS)
+	since = add_days(now, -(retry_days() or RETRY_DAYS))
 	waiting = frappe.get_all(
 		QUEUE,
 		filters={
@@ -297,6 +305,63 @@ class RemoteSite:
 			{"Authorization": f"token {(device.forward_api_key or '').strip()}:{(secret or '').strip()}", "Accept": "application/json"}
 		)
 
+	def check(self) -> list:
+		"""Read-only test of everything forwarding needs over there. Returns [(ok, text), ...];
+		ok is True, False, or None when it could not be checked. Creates nothing."""
+		out = []
+
+		def call(path, **params):
+			resp = self.session.get(f"{self.base}{path}", params=params, timeout=TIMEOUT)
+			resp.raise_for_status()
+			return resp.json()
+
+		try:
+			user = call("/api/method/frappe.auth.get_logged_user").get("message")
+			out.append((True, f"Connected to {self.base} as {user}"))
+		except Exception as exc:
+			status = getattr(getattr(exc, "response", None), "status_code", None)
+			why = "API key or secret is wrong" if status in (401, 403) else "site not reachable or URL wrong"
+			return [(False, f"Cannot log in to {self.base} ({why}): {str(exc)[:200]}")]
+
+		try:
+			found = self.employees_by_pin()
+			out.append((True, f"Can read Employee: {len(found)} Active employee(s) with an Attendance Device ID"))
+			if not found:
+				out.append((None, "No Active employee there has an Attendance Device ID yet, so every punch would stay Unmatched"))
+		except Exception as exc:
+			out.append((False, f"Cannot read Employee (give the API user's role Read on Employee): {str(exc)[:150]}"))
+
+		try:
+			self._get("Employee Checkin", [["time", ">", "2100-01-01"]], ["employee", "time"])
+			out.append((True, "Can read Employee Checkin including its Time"))
+		except Exception as exc:
+			out.append((False, f"Cannot read Employee Checkin with its Time (needed to skip repeats): {str(exc)[:150]}"))
+
+		try:
+			roles = {r["role"] for r in call(
+				"/api/method/frappe.client.get_list", doctype="Has Role", parent="User",
+				filters=json.dumps({"parent": user}), fields=json.dumps(["role"]), limit_page_length=0,
+			).get("message") or []} | {"All"}
+			meta = next(d for d in call("/api/method/frappe.desk.form.load.getdoctype", doctype="Employee Checkin")["docs"] if d.get("name") == "Employee Checkin")
+			perms = [p for p in meta.get("permissions") or [] if p.get("role") in roles]
+			level = cint(next((f.get("permlevel") for f in meta.get("fields") or [] if f.get("fieldname") == "time"), 0))
+			mine = ", ".join(sorted(roles - {"All"})) or "the API user's role"
+			if any(cint(p.get("create")) and not cint(p.get("permlevel")) for p in perms):
+				out.append((True, "Can create Employee Checkin"))
+			else:
+				out.append((False, f"Cannot create Employee Checkin: give {mine} Create (and Write) at Level 0"))
+			if not level or any(cint(p.get("write")) and cint(p.get("permlevel")) == level for p in perms):
+				out.append((True, "Can set the Time of a check-in, so punches keep their real time"))
+			else:
+				out.append((False, (
+					f"The Time field of Employee Checkin is on permission Level {level} there and {mine} has no Write on that level. "
+					f"Punches would be saved with the CURRENT time instead of the punch time. Fix on that site: Role Permission Manager > "
+					f"Employee Checkin > add {mine} at Level {level} with Read and Write."
+				)))
+		except Exception as exc:
+			out.append((None, f"Could not check the create / Time permissions (send one punch and look for 'TIME CHANGED' in ADMS Bridge Log): {str(exc)[:150]}"))
+		return out
+
 	def _get(self, doctype, filters, fields):
 		resp = self.session.get(
 			f"{self.base}/api/resource/{doctype}",
@@ -340,6 +405,24 @@ class RemoteSite:
 			except Exception:
 				saved = None
 		return data.get("name") or "", saved
+
+
+@frappe.whitelist()
+def test_connection(serial_number: str) -> dict:
+	"""Button "Test Connection To Other Site" on a machine row. Uses the SAVED settings; changes nothing anywhere."""
+	frappe.only_for("System Manager")
+	settings = frappe.get_cached_doc(SETTINGS)
+	device = next(
+		(r for r in settings.get("devices") or [] if (r.serial_number or "").strip().lower() == (serial_number or "").strip().lower()),
+		None,
+	)
+	if device is None or not (device.get("forward_to_site") or "").strip():
+		return {"ok": False, "lines": [[False, "Fill in Forward To Site, API Key and API Secret on this machine's row and save first."]]}
+	try:
+		lines = RemoteSite(device).check()
+	except Exception as exc:
+		lines = [(False, f"Test could not run: {str(exc)[:300]}")]
+	return {"ok": all(ok is not False for ok, _ in lines), "lines": [list(x) for x in lines]}
 
 
 def clear_old_queue():

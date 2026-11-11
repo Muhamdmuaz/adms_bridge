@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-11-11 19:40:00.000000",
+ "modified": "2026-11-11 20:30:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -25,6 +25,7 @@
   "forward_to_site",
   "forward_only_unmatched",
   "forward_paused",
+  "test_connection",
   "section_break_push",
   "push_employees",
   "push_remove_users",
@@ -102,6 +103,13 @@
    "fieldname": "forward_paused",
    "fieldtype": "Check",
    "label": "Pause Sending"
+  },
+  {
+   "depends_on": "forward_to_site",
+   "fieldname": "test_connection",
+   "fieldtype": "Button",
+   "label": "Test Connection To Other Site",
+   "description": "Save first. Checks the saved site, key and the permissions the other site must give; creates nothing there."
   },
   {
    "fieldname": "section_break_push",
