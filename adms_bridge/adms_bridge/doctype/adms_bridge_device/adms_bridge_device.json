@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-11-11 20:30:00.000000",
+ "modified": "2026-11-11 21:00:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -29,6 +29,8 @@
   "section_break_push",
   "push_employees",
   "push_remove_users",
+  "accept_remote_employees",
+  "remote_remove_users",
   "forward_api_key",
   "forward_api_secret"
  ],
@@ -130,6 +132,22 @@
    "fieldtype": "Check",
    "label": "Also Remove Users From Machine",
    "description": "Ticked: when an Employee's ID is cleared/changed, they are no longer Active, or deleted, their user (and fingerprints) is removed from this machine. Leave off on a machine shared with another site."
+  },
+  {
+   "default": "0",
+   "depends_on": "forward_to_site",
+   "fieldname": "accept_remote_employees",
+   "fieldtype": "Check",
+   "label": "Accept Employees From Other Site",
+   "description": "The site in Forward To Site may add / rename its own employees on this machine (through a Webhook on its Employee calling adms_bridge.adms.commands.remote_employee). IDs of this site's Active employees are never touched."
+  },
+  {
+   "default": "0",
+   "depends_on": "accept_remote_employees",
+   "fieldname": "remote_remove_users",
+   "fieldtype": "Check",
+   "label": "Other Site May Remove Users",
+   "description": "Also remove the other site's employee from the machine (with fingerprints) when their ID is cleared/changed, they are no longer Active, or deleted there."
   },
   {
    "fieldname": "forward_api_key",

@@ -20,3 +20,6 @@ def ensure_custom_fields():
 	"""Runs after install and after every migrate, so a deploy never leaves the field missing."""
 	if frappe.db.exists("DocType", "Employee Checkin"):
 		create_custom_fields(CUSTOM_FIELDS, ignore_validate=True, update=True)
+	# Role for the API user another site's Webhook logs in with (adms_bridge.adms.commands.remote_employee).
+	if not frappe.db.exists("Role", "ADMS Bridge Remote"):
+		frappe.get_doc({"doctype": "Role", "role_name": "ADMS Bridge Remote", "desk_access": 0}).insert(ignore_permissions=True)

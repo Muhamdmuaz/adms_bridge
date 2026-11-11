@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.10.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 73 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
+> **Status: v0.11.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 78 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -177,3 +177,19 @@ row in **ADMS Bridge Device Command** as *Done* or *Failed*; an unanswered comma
   exact permission to add on that site.
 - **Retry Failed Punches For (Days)** (default 7): how long a failed / unmatched punch is retried once a day.
   0 = never on its own; it is still sent when the settings are saved.
+
+
+## Let the other site add / remove its own people on a shared machine (v0.11)
+
+On the machine row (which already has Forward To Site) tick **Accept Employees From Other Site**, and, if that site
+may also remove users, **Other Site May Remove Users**. Then on the OTHER site add a **Webhook**:
+
+- DocType `Employee`, event `on_update` (and a second one for `on_trash` with `"event": "on_trash"`)
+- URL `https://<this site>/api/method/adms_bridge.adms.commands.remote_employee`, method POST, JSON
+- Header `Authorization: token <api key>:<api secret>` of a user here with the role **ADMS Bridge Remote**
+- Body:
+  `{"site": "<other site url as in Forward To Site>", "employee": "{{ doc.name }}", "employee_name": "{{ doc.employee_name }}", "attendance_device_id": "{{ doc.attendance_device_id or '' }}", "status": "{{ doc.status }}", "event": "on_update"}`
+
+Saving an Employee there then adds / renames / (if allowed) removes them on the machine within about a minute.
+An ID that belongs to an Active employee of this site is never added or removed by the other site; that is logged
+as a Warning instead.

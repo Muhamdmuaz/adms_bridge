@@ -130,6 +130,9 @@ def env(monkeypatch):
 	fake.get_traceback = lambda: "tb"
 	fake.whitelist = lambda *a, **k: (a[0] if a and callable(a[0]) else (lambda f: f))
 	fake.only_for = lambda *a, **k: None
+	fake.roles = ["ADMS Bridge Remote"]
+	fake.get_roles = lambda *a: list(fake.roles)
+	fake.PermissionError = type("PermissionError", (Exception,), {})
 	def _throw(msg, *a, **k): raise Exception(msg)
 	fake.throw = _throw
 
@@ -770,3 +773,54 @@ def test_test_connection_reports_what_the_other_site_says(env, remote):
 	assert out["ok"] is False and out["lines"][1] == [False, "no Write on Level 1"]
 	env.device.forward_to_site = ""
 	assert remote.forward.test_connection("SN-1")["ok"] is False
+
+
+# ---- v0.11: the other site adds / removes its own people on the shared machine (Webhook) ----
+
+def _remote_env(env, remove=0):
+	env.device.push_employees = 1
+	env.device.forward_to_site = "https://other.example.com"
+	env.device.accept_remote_employees = 1
+	env.device.remote_remove_users = remove
+	return env.handler.commands.remote_employee
+
+
+def test_other_site_adds_renames_and_is_not_repeated(env):
+	call = _remote_env(env)
+	out = call(site="other.example.com/", employee="HR-EMP-00045", employee_name="Syed Ahsan Shah", attendance_device_id="45", status="Active", event="on_update")
+	assert out["queued"] == 1 and env.db.commands[-1]["command"].startswith("DATA UPDATE USERINFO PIN=45\tName=Syed Ahsan Shah")
+	assert call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Syed Ahsan Shah", attendance_device_id="45", status="Active")["queued"] == 0
+	assert call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan Shah", attendance_device_id="45", status="Active")["queued"] == 1
+
+
+def test_other_site_cannot_take_an_id_of_ours(env):
+	call = _remote_env(env, remove=1)
+	out = call(site="https://other.example.com", employee="HR-EMP-00003", employee_name="Fawad", attendance_device_id="8", status="Active")
+	assert out["queued"] == 0 and "belongs to EMP-0002" in out["skipped"][0] and env.db.logs[-1]["kind"] == "Warning"
+
+
+def test_other_site_removal_needs_its_own_tick(env):
+	call = _remote_env(env)
+	call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Active")
+	out = call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Left")
+	assert out["queued"] == 0 and "not allowed" in out["skipped"][0]
+	env.device.remote_remove_users = 1
+	out = call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Left")
+	assert out["queued"] == 1 and env.db.commands[-1]["command"] == "DATA DELETE USERINFO PIN=45"
+	# already removed: a later save of the Left employee does nothing
+	assert call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Left")["queued"] == 0
+
+
+def test_other_site_id_change_moves_the_user(env):
+	call = _remote_env(env, remove=1)
+	call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")
+	out = call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="46", status="Active")
+	assert out["queued"] == 2 and [c["pin"] for c in env.db.commands[-2:]] == ["45", "46"]
+
+
+def test_unknown_site_or_role_is_refused(env):
+	call = _remote_env(env)
+	assert call(site="https://elsewhere.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")["queued"] == 0
+	env.fake.roles = ["Employee"]
+	with pytest.raises(Exception):
+		call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")
