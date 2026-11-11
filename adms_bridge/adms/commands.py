@@ -38,8 +38,7 @@ KEEP_DAYS = 30
 
 
 def user_command(pin: str, name: str) -> str:
-	clean = " ".join((name or "").replace("\t", " ").encode("ascii", "ignore").decode().split())[:NAME_LIMIT]
-	return f"DATA UPDATE USERINFO PIN={pin}\tName={clean}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0"
+	return f"DATA UPDATE USERINFO PIN={pin}\tName={clean_name(name)}\tPri=0\tPasswd=\tCard=\tGrp=1\tTZ=0000000100000000\tVerify=0"
 
 
 def delete_command(pin: str) -> str:
@@ -150,75 +149,122 @@ def _site(url) -> str:
 	return url.rstrip("/")
 
 
-def _last_remote(device, site, remote_employee):
-	"""(pin, name) the other site's employee last has on this machine, or ("", "") when none / removed."""
+@frappe.whitelist(methods=["POST"])
+def remote_employee(site=None, **kwargs) -> dict:
+	"""Webhook from the other site's Employee (save / delete). Since v0.13 only a trigger: the bridge reads
+	that site's current employees itself and brings the machine in line (see sync_remote_employees),
+	so late, repeated or out-of-order webhooks cannot do anything wrong."""
+	return pull_now(site=site)
+
+
+def clean_name(name) -> str:
+	return " ".join((name or "").replace("\t", " ").encode("ascii", "ignore").decode().split())[:NAME_LIMIT]
+
+
+def _known(device, site_key) -> tuple:
+	"""What the bridge has put on this machine for the other site, per ID, from the command history:
+	{pin: {"present", "name", "employee", "manual"}} and {pin: failures in a row}."""
 	rows = frappe.get_all(
 		COMMAND,
-		filters={"device_sn": device.serial_number.strip(), "source_site": site, "remote_employee": remote_employee},
-		fields=["action", "pin", "command", "status"],
+		filters={"device_sn": device.serial_number.strip(), "source_site": site_key},
+		fields=["action", "pin", "command", "status", "remote_employee", "remote_command", "optional"],
 		order_by="creation asc",
 		limit_page_length=0,
 	)
-	rows = [r for r in rows if r.status != "Failed"]
-	if not rows or rows[-1].action == "Remove":
-		return "", ""
-	name = (rows[-1].command or "").split("Name=", 1)[-1].split("\t", 1)[0]
-	return rows[-1].pin or "", name
+	known, fails = {}, {}
+	for r in rows:
+		if cint(r.get("optional")) or not r.pin:
+			continue
+		if r.status == "Failed":
+			fails[r.pin] = fails.get(r.pin, 0) + 1
+			continue
+		fails[r.pin] = 0
+		known[r.pin] = {
+			"present": r.action != "Remove",
+			"name": (r.command or "").split("Name=", 1)[-1].split("\t", 1)[0] if r.action != "Remove" else "",
+			"employee": r.remote_employee,
+			"manual": bool(r.remote_command),
+		}
+	return known, fails
 
 
-@frappe.whitelist(methods=["POST"])
-def remote_employee(site=None, employee=None, employee_name=None, attendance_device_id=None, status=None, event=None) -> dict:
-	"""Called by the other site's Webhook on its Employee (on_update / on_trash): put that person on the
-	shared machine, rename them, or (if allowed) remove them. IDs of this site's Active employees are protected."""
-	if not set(frappe.get_roles()) & {REMOTE_ROLE, "System Manager"}:
-		frappe.throw("Not permitted", frappe.PermissionError)
-	site, employee = _site(site), (employee or "").strip()
-	if not site or not employee:
-		frappe.throw("site and employee are required")
-	devices = [
-		d for d in _push_devices() if cint(d.get("accept_remote_employees")) and _site(d.get("forward_to_site")) == site
-	]
-	out = {"queued": 0, "skipped": []}
-	if not devices:
-		out["skipped"].append(f"No machine here accepts employees from {site}")
-		return out
-	new_pin = normalize_pin(attendance_device_id) if attendance_device_id else ""
-	active = status == "Active" and event != "on_trash"
-	ours = {
-		normalize_pin(e.attendance_device_id): e.name
-		for e in frappe.get_all(
-			"Employee",
-			filters={"status": "Active", "attendance_device_id": ["is", "set"]},
-			fields=["name", "attendance_device_id"],
-			limit_page_length=0,
-		)
-	}
+def _warn_once(key, summary, details, sn):
+	"""One Warning per day for the same standing problem, not one per sync."""
+	key = f"adms_bridge:warned:{key}"
+	if _cache().get_value(key):
+		return
+	_cache().set_value(key, 1, expires_in_sec=24 * 3600)
+	frappe.get_doc(
+		{"doctype": "ADMS Bridge Log", "kind": "Warning", "device_sn": sn, "summary": summary[:140], "details": details}
+	).insert(ignore_permissions=True)
+
+
+MAX_FAILS = 3  # an ID the machine refused this often in a row is left alone (a Machine Command can still force it)
+
+
+def sync_remote_employees(remote, site_key, devices) -> dict:
+	"""Bring the machine in line with the other site's Active employees that have an Attendance Device ID.
+
+	State based, so it can run any number of times: someone already on the machine is not sent again, a new or
+	renamed one is added, one who is gone (deleted, not Active, ID cleared or changed) is removed if allowed.
+	Guards: IDs of this site's Active employees are never touched; an empty list from the other site removes
+	nobody; more removals at once than "Most Users Removed In One Sync" removes nobody (all are reported instead);
+	a user removed with a Machine Command is not added back until a Machine Command adds them again."""
+	out = {"added": 0, "removed": 0, "held": 0}
+	desired, doubles = {}, []
+	for r in sorted(remote.active_employees(), key=lambda r: r.get("name") or ""):
+		pin = normalize_pin(r.get("attendance_device_id")) if r.get("attendance_device_id") else ""
+		if not pin:
+			continue
+		if pin in desired:
+			doubles.append(f"ID {pin}: {desired[pin][0]} and {r.get('name')}")
+			continue
+		desired[pin] = (r.get("name"), clean_name(r.get("employee_name")))
+	ours = _ours()
 	for device in devices:
-		old_pin, old_name = _last_remote(device, site, employee)
-		if old_pin and (old_pin != new_pin or not active):
-			if not cint(device.get("remote_remove_users")):
-				out["skipped"].append(f"ID {old_pin}: removing is not allowed for {site}")
-			elif old_pin in ours:
-				out["skipped"].append(f"ID {old_pin} belongs to {ours[old_pin]} here; not removed")
-			else:
-				out["queued"] += queue(device, delete_command(old_pin), pin=old_pin, action="Remove", source_site=site, remote_employee=employee)
-		if new_pin and active:
-			if new_pin in ours:
-				out["skipped"].append(f"ID {new_pin} already belongs to {ours[new_pin]} here; give {employee} another ID")
-			elif new_pin != old_pin or (employee_name or "")[:NAME_LIMIT] != old_name:
-				out["queued"] += queue(
-					device, user_command(new_pin, employee_name), pin=new_pin, source_site=site, remote_employee=employee
-				)
-	if out["skipped"]:
-		frappe.get_doc(
-			{
-				"doctype": "ADMS Bridge Log",
-				"kind": "Warning",
-				"device_sn": devices[0].serial_number,
-				"summary": f"{site}: {employee} not (fully) applied to the machine"[:140],
-				"details": "\n".join(out["skipped"]),
-			}
-		).insert(ignore_permissions=True)
+		sn = device.serial_number.strip()
+		known, fails = _known(device, site_key)
+		present = {pin for pin, k in known.items() if k["present"]}
+		if doubles:
+			_warn_once(f"double:{sn}:{len(doubles)}", f"{site_key}: two employees share one machine ID", "\n".join(doubles[:50]), sn)
+		if not desired and present:
+			_warn_once(f"empty:{sn}", f"{site_key} returned no employees; nobody was removed from the machine",
+				"Check the API user's Read permission on Employee there (Test Connection).", sn)
+			continue
+		clash = []
+		for pin, (emp, name) in desired.items():
+			k = known.get(pin)
+			if pin in ours:
+				clash.append(f"ID {pin} ({emp} there) belongs to {ours[pin]} here")
+				continue
+			if k and k["present"] and k["name"] == name:
+				continue  # already on the machine
+			if k and not k["present"] and k["manual"] and k["employee"] == emp:
+				continue  # taken off on purpose with a Machine Command
+			if fails.get(pin, 0) >= MAX_FAILS:
+				continue
+			out["added"] += queue(device, user_command(pin, name), pin=pin, source_site=site_key, remote_employee=emp)
+		if clash:
+			_warn_once(f"clash:{sn}:{','.join(sorted(clash))[:80]}", f"{site_key}: machine ID already used by this site", "\n".join(clash[:50]), sn)
+		gone = sorted(pin for pin in present if pin not in desired and pin not in ours and fails.get(pin, 0) < MAX_FAILS)
+		if not gone or not cint(device.get("remote_remove_users")):
+			continue
+		limit = device.get("remote_max_removals")
+		limit = 5 if limit in (None, "") else cint(limit)
+		if len(gone) > limit:
+			out["held"] += len(gone)
+			_warn_once(
+				f"held:{sn}:{','.join(gone)[:80]}",
+				f"{site_key}: {len(gone)} users would be removed at once; none were removed",
+				f"More than 'Most Users Removed In One Sync' ({limit}). Removing deletes fingerprints, so this is held back. "
+				"If it is intended, raise that number for a moment or use Machine Commands. IDs: " + ", ".join(gone),
+				sn,
+			)
+			continue
+		for pin in gone:
+			out["removed"] += queue(
+				device, delete_command(pin), pin=pin, action="Remove", source_site=site_key, remote_employee=known[pin]["employee"]
+			)
 	return out
 
 
@@ -360,9 +406,12 @@ def pull_remote_commands(site=None):
 	for site_key, devices in by_site.items():
 		try:
 			remote = forward.RemoteSite(devices[0])
+		except Exception:
+			continue  # other site unreachable: everything waits for the next time
+		try:
 			rows = remote.pending_machine_commands()
 		except Exception:
-			continue  # other site unreachable: its rows stay Pending there and are taken next time
+			rows = []  # that site has no Machine Command doctype (or it is unreachable)
 		ours = _ours()
 		for mc in rows:
 			try:
@@ -371,6 +420,11 @@ def pull_remote_commands(site=None):
 				frappe.db.rollback()
 				continue
 			frappe.db.commit()
+		try:
+			sync_remote_employees(remote, site_key, devices)
+		except Exception:
+			frappe.db.rollback()
+		frappe.db.commit()
 		report_remote(site=site_key, remote=remote)
 
 

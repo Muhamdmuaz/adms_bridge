@@ -362,6 +362,12 @@ class RemoteSite:
 			out.append((None, f"Could not check the create / Time permissions (send one punch and look for 'TIME CHANGED' in ADMS Bridge Log): {str(exc)[:150]}"))
 		return out
 
+	def active_employees(self) -> list:
+		"""Active employees over there that have an Attendance Device ID (for the machine's user list)."""
+		return self._get(
+			"Employee", [["status", "=", "Active"], ["attendance_device_id", "is", "set"]], ["name", "employee_name", "attendance_device_id"]
+		)
+
 	def pending_machine_commands(self) -> list:
 		"""Rows of the other site's "Machine Command" doctype waiting for the machine (v0.12)."""
 		return self._get(

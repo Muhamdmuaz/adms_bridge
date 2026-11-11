@@ -1,6 +1,6 @@
 {
  "creation": "2026-10-02 12:00:00.000000",
- "modified": "2026-11-11 22:30:00.000000",
+ "modified": "2026-11-11 23:10:00.000000",
  "modified_by": "Administrator",
  "owner": "Administrator",
  "docstatus": 0,
@@ -31,6 +31,7 @@
   "push_remove_users",
   "accept_remote_employees",
   "remote_remove_users",
+  "remote_max_removals",
   "remote_poll_minutes",
   "forward_api_key",
   "forward_api_secret"
@@ -140,7 +141,7 @@
    "fieldname": "accept_remote_employees",
    "fieldtype": "Check",
    "label": "Accept Employees From Other Site",
-   "description": "The site in Forward To Site may add / rename its own employees on this machine (through a Webhook on its Employee calling adms_bridge.adms.commands.remote_employee). IDs of this site's Active employees are never touched."
+   "description": "The site in Forward To Site decides which of ITS employees are on this machine: its Active employees with an Attendance Device ID are added / renamed (checked on its Webhook and every 'Check Other Site...' minutes), and its Machine Command rows are carried out. IDs of this site's Active employees are never touched."
   },
   {
    "default": "0",
@@ -148,15 +149,23 @@
    "fieldname": "remote_remove_users",
    "fieldtype": "Check",
    "label": "Other Site May Remove Users",
-   "description": "Also remove the other site's employee from the machine (with fingerprints) when their ID is cleared/changed, they are no longer Active, or deleted there."
+   "description": "Also remove the other site's user from the machine (with fingerprints) when that employee is deleted, no longer Active, or their ID is cleared or changed there."
+  },
+  {
+   "default": "5",
+   "depends_on": "remote_remove_users",
+   "fieldname": "remote_max_removals",
+   "fieldtype": "Int",
+   "label": "Most Users Removed In One Sync",
+   "description": "Safety: if more of the other site's users than this would be removed from the machine at once (e.g. after a bulk change of IDs there), nobody is removed and a Warning is logged instead. Removing deletes fingerprints."
   },
   {
    "default": "10",
    "depends_on": "accept_remote_employees",
    "fieldname": "remote_poll_minutes",
    "fieldtype": "Int",
-   "label": "Check Other Site For Machine Commands Every (Minutes)",
-   "description": "Reads the other site's Pending Machine Command rows this often while the machine is online (one small request). 0 = only when that site's Webhook calls pull_now."
+   "label": "Check Other Site Every (Minutes)",
+   "description": "How often the other site's employees and Pending Machine Commands are read while the machine is online (two small requests). Its Webhook makes it immediate; this is the safety net. 0 = only on the Webhook."
   },
   {
    "fieldname": "forward_api_key",

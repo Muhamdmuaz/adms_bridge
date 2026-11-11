@@ -463,6 +463,9 @@ class FakeRemote:
 				out.setdefault(emp, []).append(t)
 		return out
 
+	def active_employees(self):
+		return [dict(e) for e in FakeRemote.staff]
+
 	def pending_machine_commands(self):
 		return [dict(m) for m in FakeRemote.mc if m["status"] == "Pending"]
 
@@ -485,7 +488,7 @@ def remote(env):
 	forward = importlib.import_module("adms_bridge.adms.forward")
 	FakeRemote.created, FakeRemote.down, FakeRemote.refuse_2, FakeRemote.saves_now = [], False, False, False
 	FakeRemote.calls = 0
-	FakeRemote.mc, FakeRemote.put_down = [], False
+	FakeRemote.mc, FakeRemote.put_down, FakeRemote.staff = [], False, []
 	FakeRemote.employees = {"1001": "HR-EMP-1", "1002": "HR-EMP-2"}
 	FakeRemote.refused = forward.RemoteRefused
 	forward.RemoteSite = FakeRemote
@@ -789,62 +792,12 @@ def test_test_connection_reports_what_the_other_site_says(env, remote):
 	assert remote.forward.test_connection("SN-1")["ok"] is False
 
 
-# ---- v0.11: the other site adds / removes its own people on the shared machine (Webhook) ----
-
-def _remote_env(env, remove=0):
-	env.device.push_employees = 1
-	env.device.forward_to_site = "https://other.example.com"
-	env.device.accept_remote_employees = 1
-	env.device.remote_remove_users = remove
-	return env.handler.commands.remote_employee
-
-
-def test_other_site_adds_renames_and_is_not_repeated(env):
-	call = _remote_env(env)
-	out = call(site="other.example.com/", employee="HR-EMP-00045", employee_name="Syed Ahsan Shah", attendance_device_id="45", status="Active", event="on_update")
-	assert out["queued"] == 1 and env.db.commands[-1]["command"].startswith("DATA UPDATE USERINFO PIN=45\tName=Syed Ahsan Shah")
-	assert call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Syed Ahsan Shah", attendance_device_id="45", status="Active")["queued"] == 0
-	assert call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan Shah", attendance_device_id="45", status="Active")["queued"] == 1
-
-
-def test_other_site_cannot_take_an_id_of_ours(env):
-	call = _remote_env(env, remove=1)
-	out = call(site="https://other.example.com", employee="HR-EMP-00003", employee_name="Fawad", attendance_device_id="8", status="Active")
-	assert out["queued"] == 0 and "belongs to EMP-0002" in out["skipped"][0] and env.db.logs[-1]["kind"] == "Warning"
-
-
-def test_other_site_removal_needs_its_own_tick(env):
-	call = _remote_env(env)
-	call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Active")
-	out = call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Left")
-	assert out["queued"] == 0 and "not allowed" in out["skipped"][0]
-	env.device.remote_remove_users = 1
-	out = call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Left")
-	assert out["queued"] == 1 and env.db.commands[-1]["command"] == "DATA DELETE USERINFO PIN=45"
-	# already removed: a later save of the Left employee does nothing
-	assert call(site="https://other.example.com", employee="HR-EMP-00045", employee_name="Ahsan", attendance_device_id="45", status="Left")["queued"] == 0
-
-
-def test_other_site_id_change_moves_the_user(env):
-	call = _remote_env(env, remove=1)
-	call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")
-	out = call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="46", status="Active")
-	assert out["queued"] == 2 and [c["pin"] for c in env.db.commands[-2:]] == ["45", "46"]
-
-
-def test_unknown_site_or_role_is_refused(env):
-	call = _remote_env(env)
-	assert call(site="https://elsewhere.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")["queued"] == 0
-	env.fake.roles = ["Employee"]
-	with pytest.raises(Exception):
-		call(site="https://other.example.com", employee="E1", employee_name="A", attendance_device_id="45", status="Active")
-
-
 # ---- v0.12: the other site's "Machine Command" rows ----
 
 def _mc_env(env, remote):
 	env.device.accept_remote_employees = 1
 	env.device.remote_poll_minutes = 10
+	remote.cls.staff = [{"name": "HR-EMP-00045", "employee_name": "Syed Ahsan Shah", "attendance_device_id": "45"}]
 	remote.cls.mc = [
 		{"name": "MC-00001", "employee": "HR-EMP-00045", "employee_name": "Syed Ahsan Shah", "device_pin": "45", "action": "Add", "device_sn": "", "status": "Pending"},
 		{"name": "MC-00002", "employee": "HR-EMP-00014", "employee_name": "Saeed", "device_pin": "114", "action": "Remove", "device_sn": "", "status": "Pending"},
@@ -892,3 +845,105 @@ def test_pull_is_throttled_by_the_machine_polls(env, remote):
 	env.clock.now += timedelta(minutes=11)
 	env.call("GET", "/iclock/getrequest?SN=SN-1")
 	assert env.fake.enqueued.count("adms_bridge.adms.commands.pull_remote_commands") == 2
+
+
+# ---- v0.13: the machine follows the other site's employee list (state based, no doubles) ----
+
+def _sync_env(env, remote, staff, remove=1, limit=None):
+	env.device.accept_remote_employees = 1
+	env.device.remote_remove_users = remove
+	env.device.remote_max_removals = limit
+	remote.cls.staff = [{"name": n, "employee_name": nm, "attendance_device_id": pin} for n, nm, pin in staff]
+	return env.handler.commands
+
+
+def _answer_all(env, ret=0):
+	text = env.call("GET", "/iclock/getrequest?SN=SN-1")[1]
+	ids = [l.split(":")[1] for l in text.splitlines() if l.startswith("C:")]
+	env.call("POST", "/iclock/devicecmd?SN=SN-1", "".join(f"ID={i}&Return={ret}&CMD=DATA\n" for i in ids))
+
+
+def _cmds(env):
+	return [c["command"].split("\t")[0].replace("DATA ", "") for c in env.db.commands]
+
+
+def test_sync_adds_once_however_often_it_runs(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "Saeed", "104"), ("E2", "Tariq", "0106")])
+	for _ in range(5):
+		cmd.pull_remote_commands()
+	assert _cmds(env) == ["UPDATE USERINFO PIN=104", "UPDATE USERINFO PIN=106"]
+	_answer_all(env)
+	cmd.pull_remote_commands()
+	assert len(env.db.commands) == 2
+
+
+def test_sync_renames_and_removes_who_left(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "Saeed", "104"), ("E2", "Tariq", "106")])
+	cmd.pull_remote_commands(); _answer_all(env)
+	remote.cls.staff = [{"name": "E1", "employee_name": "Saeed Ahmad", "attendance_device_id": "104"}]  # E2 deleted / Left
+	cmd.pull_remote_commands()
+	assert _cmds(env)[2:] == ["UPDATE USERINFO PIN=104", "DELETE USERINFO PIN=106"] and "Name=Saeed Ahmad" in env.db.commands[2]["command"]
+	_answer_all(env); cmd.pull_remote_commands()
+	assert len(env.db.commands) == 4
+
+
+def test_sync_never_touches_our_ids_and_warns_once(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "X", "8")])
+	logs = len(env.db.logs)
+	cmd.pull_remote_commands(); cmd.pull_remote_commands()
+	assert env.db.commands == [] and len(env.db.logs) == logs + 1 and "already used" in env.db.logs[-1]["summary"]
+
+
+def test_empty_list_from_the_other_site_removes_nobody(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "Saeed", "104")])
+	cmd.pull_remote_commands(); _answer_all(env)
+	remote.cls.staff = []
+	cmd.pull_remote_commands()
+	assert len(env.db.commands) == 1 and "nobody was removed" in env.db.logs[-1]["summary"]
+
+
+def test_bulk_id_change_adds_new_ids_but_holds_the_mass_removal(env, remote):
+	old = [(f"E{i}", f"W{i}", str(1000 + i)) for i in range(1, 9)]
+	cmd = _sync_env(env, remote, old)
+	cmd.pull_remote_commands(); _answer_all(env)
+	remote.cls.staff = [{"name": n, "employee_name": nm, "attendance_device_id": str(int(p) - 900)} for n, nm, p in old]
+	cmd.pull_remote_commands()
+	assert sum("UPDATE" in c for c in _cmds(env)) == 16 and not any("DELETE" in c for c in _cmds(env))
+	assert "none were removed" in env.db.logs[-1]["summary"]
+	env.device.remote_max_removals = 10  # the owner confirms by raising the limit
+	cmd.pull_remote_commands()
+	assert sum("DELETE" in c for c in _cmds(env)) == 8
+
+
+def test_removal_needs_its_tick(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "Saeed", "104"), ("E2", "Tariq", "106")], remove=0)
+	cmd.pull_remote_commands(); _answer_all(env)
+	remote.cls.staff = remote.cls.staff[:1]
+	cmd.pull_remote_commands()
+	assert len(env.db.commands) == 2
+
+
+def test_user_removed_by_machine_command_is_not_added_back(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "Saeed", "104")])
+	cmd.pull_remote_commands(); _answer_all(env)
+	remote.cls.mc = [{"name": "MC-1", "employee": "E1", "employee_name": "Saeed", "device_pin": "104", "action": "Remove", "device_sn": "", "status": "Pending"}]
+	cmd.pull_remote_commands(); _answer_all(env)
+	n = len(env.db.commands)
+	cmd.pull_remote_commands()
+	assert len(env.db.commands) == n  # still Active there, but taken off on purpose
+	remote.cls.mc.append({"name": "MC-2", "employee": "E1", "employee_name": "Saeed", "device_pin": "104", "action": "Add", "device_sn": "", "status": "Pending"})
+	cmd.pull_remote_commands()
+	assert env.db.commands[-1]["command"].startswith("DATA UPDATE USERINFO PIN=104")
+
+
+def test_machine_that_keeps_refusing_is_not_asked_forever(env, remote):
+	cmd = _sync_env(env, remote, [("E1", "Saeed", "104")])
+	for _ in range(6):
+		cmd.pull_remote_commands(); _answer_all(env, ret=-1)
+	assert len(env.db.commands) == 3
+
+
+def test_employee_webhook_is_only_a_trigger(env, remote):
+	cmd = _sync_env(env, remote, [])
+	out = cmd.remote_employee(site="https://other.example.com", employee="E9", attendance_device_id="8", status="Left", event="on_trash")
+	assert out == {"queued": True} and env.db.commands == []

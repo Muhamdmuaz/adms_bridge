@@ -10,8 +10,8 @@ ZKTeco machine ──(ADMS, HTTPS)──►  https://your-site.frappe.cloud/iclo
 No PC at the factory, no middleware server, no port forwarding: the machine calls out to your site.
 Frappe / HRMS **v15 and v16**.
 
-> **Status: v0.12.1.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
-> 81 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
+> **Status: v0.13.0.** Cross-checked against ZKTeco's PUSH SDK documentation, two open-source ADMS servers and the HRMS source, and covered by
+> 85 automated tests (protocol parsing, both upload styles, stamps, de-duplication, start date, large replays, Shift Type sync point, rounding, forwarding, shared machines).
 > **Not yet run against a real bench and a real machine**, so expect to read **ADMS Bridge Log** on the first run.
 
 ## Requirements
@@ -213,3 +213,20 @@ takes its Pending rows and carries them out:
 - An ID that belongs to an Active employee of this site is refused (row marked Failed with the reason).
 - Needs **Accept Employees From Other Site** on the machine row and, on the other site, Read + Write on Machine Command for
   the forwarding API user.
+
+
+## The machine follows the other site's employee list (v0.13)
+
+With **Accept Employees From Other Site** ticked, the bridge no longer acts on what a webhook *says*; a webhook
+(Employee save / delete, or Machine Command) is only a trigger. The bridge then reads the other site's Active employees
+that have an Attendance Device ID and compares them with what it has already put on the machine:
+
+- already there with the same name: nothing is sent (no doubles, however often it runs);
+- new, or renamed: added / renamed;
+- deleted, no longer Active, ID cleared or changed: removed, if **Other Site May Remove Users** is ticked.
+
+The same comparison runs every **Check Other Site Every (Minutes)** as a safety net, so a missed webhook heals itself.
+Guards: IDs of this site's Active employees are never touched; an empty answer from the other site removes nobody;
+more removals at once than **Most Users Removed In One Sync** (default 5) removes nobody and logs a Warning; a user taken
+off with a Machine Command stays off until a Machine Command adds them again; an ID the machine refuses 3 times in a row
+is left alone; standing problems are logged once a day, not on every sync.
