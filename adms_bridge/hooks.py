@@ -20,6 +20,7 @@ scheduler_events = {
 		"adms_bridge.adms.forward.clear_old_queue",
 		"adms_bridge.adms.forward.retry_waiting",
 		"adms_bridge.adms.commands.clear_old",
+		"adms_bridge.vendor_rates.scheduled_sync",
 	],
 }
 
