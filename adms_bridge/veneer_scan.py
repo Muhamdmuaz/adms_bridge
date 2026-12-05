@@ -176,7 +176,7 @@ def open_projects(txt=None):
 		sos = frappe.get_all(
 			"Sales Order",
 			filters={"project": p.name, "docstatus": 1, "status": ["!=", "Closed"]},
-			fields=["name", "customer", "customer_name", "transaction_date", "per_delivered", "status"],
+			fields=["name", "customer", "customer_name", "transaction_date", "per_delivered", "per_billed", "status"],
 			order_by="transaction_date asc",
 		)
 		if not sos:
@@ -243,12 +243,8 @@ def open_projects(txt=None):
 				"can_deliver": any(flt(s.per_delivered) < 100 for s in sos),
 				"can_close": all(flt(s.per_delivered) >= 99.99 for s in sos)
 				and not any(l["complete_wo"] for l in lines),
-				"outstanding": flt(
-					frappe.db.sql(
-						"select sum(outstanding_amount) from `tabSales Invoice` where project = %s and docstatus = 1",
-						(p.name,),
-					)[0][0]
-				),
+				"outstanding": _project_due(p.name),
+				"unbilled": [s.name for s in sos if flt(s.per_billed) < 99.99],
 				"lines": lines,
 			}
 		)
@@ -593,22 +589,40 @@ def deliver(sales_order, so_items=None):
 
 
 @frappe.whitelist()
-def close_project(project):
-	"""Mark the project Completed once everything on its Sales Orders is delivered and no job is left open."""
+def complete_project(project):
+	"""Mark the project Completed. Allowed only when everything on its Sales Orders is delivered and billed,
+	no job (Work Order) is left open and the customer owes nothing on the project's invoices."""
 	_check_role()
 	sos = frappe.get_all("Sales Order", filters={"project": project, "docstatus": 1, "status": ["!=", "Closed"]},
-		fields=["name", "per_delivered"])
+		fields=["name", "per_delivered", "per_billed"])
+	problems = []
 	left = [s.name for s in sos if flt(s.per_delivered) < 99.99]
 	if left:
-		frappe.throw(_("Abhi deliver nahi hua: {0}").format(", ".join(left)))
+		problems.append(_("Abhi deliver nahi hua: {0}").format(", ".join(left)))
+	unbilled = [s.name for s in sos if flt(s.per_billed) < 99.99]
+	if unbilled:
+		problems.append(_("Is ka bill (Sales Invoice) poora submit nahi hua: {0}").format(", ".join(unbilled)))
 	open_wo = frappe.get_all("Work Order", filters={"project": project, "docstatus": ["<", 2],
 		"status": ["not in", ["Completed", "Stopped", "Closed"]]}, pluck="name")
 	if open_wo:
-		frappe.throw(_("Pehle ye Work Order mukammal karein: {0}").format(", ".join(open_wo)))
+		problems.append(_("Ye Work Order abhi mukammal nahi: {0}").format(", ".join(open_wo)))
+	due = _project_due(project)
+	if due > 0.99:
+		problems.append(_("Customer par is project ke abhi {0} baqi hain.").format(frappe.format(due, {"fieldtype": "Currency"})))
+	if problems:
+		frappe.throw("<br>".join(problems), title=_("Project abhi Complete nahi ho sakta"))
 	doc = frappe.get_doc("Project", project)
 	doc.status = "Completed"
 	doc.save()
 	return {"doctype": "Project", "name": doc.name, "status": doc.status}
+
+
+def _project_due(project):
+	return flt(
+		frappe.db.sql(
+			"select sum(outstanding_amount) from `tabSales Invoice` where project = %s and docstatus = 1", (project,)
+		)[0][0]
+	)
 
 
 # ---------------------------------------------------------------- print helper
