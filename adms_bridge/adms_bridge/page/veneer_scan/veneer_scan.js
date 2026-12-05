@@ -778,7 +778,7 @@ class VeneerScan {
 				const how = { bill: __("Bill ki raqam kam ho gayi."), credit: __("Customer ke khate mein credit rakh diya."),
 					cash: m.payment ? __("Cash wapis: {0} ({1}).", [format_currency(m.refund), m.payment]) : __("Cash wapis ki entry Muaz Sahab karenge.") }[m.mode] || "";
 				frappe.msgprint({ title: __("Return ho gaya"), indicator: "green",
-					message: `${__("Credit Note")}: <a href="/app/sales-invoice/${encodeURIComponent(m.name)}">${this.esc(m.name)}</a> &middot; ${format_currency(m.amount)}<br>${how}<br>${__("Pieces bundle mein wapis aa gaye.")}` });
+					message: `${__("Credit Note")}: <a href="/app/sales-invoice/${encodeURIComponent(m.name)}">${this.esc(m.name)}</a> &middot; ${format_currency(m.amount)}<br>${how}${m.discount_back ? `<br>${__("Discount wapis liya")}: ${format_currency(m.discount_back)}` : ""}<br>${__("Pieces bundle mein wapis aa gaye.")}` });
 				this.view = "history";
 				this.render();
 			});

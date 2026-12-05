@@ -850,7 +850,7 @@ def make_return(invoice, lines, refund=None):
 	ret.set("payment_schedule", [])
 	amount = flt(amount, 2)
 
-	extra = flt(amount - max(flt(si.outstanding_amount), 0) - _bill_discount(si.name), 2)
+	extra = flt(amount - max(flt(si.outstanding_amount), 0) - _discount_share(si, amount), 2)
 	if extra > 0.99 and refund not in ("cash", "credit"):
 		return {"ask": True, "amount": amount, "outstanding": flt(si.outstanding_amount), "refund": extra}
 	mode = refund if extra > 0.99 else "bill"
@@ -872,7 +872,7 @@ def make_return(invoice, lines, refund=None):
 
 
 def _bill_discount(invoice):
-	"""Discount given on a bill (in its payments, or as a discount entry) and not yet taken back by a return."""
+	"""(discount given on a bill - in its payments or as discount entries -, part of it already taken back by returns)."""
 	given = flt(frappe.db.sql(
 		"""select sum(d.amount) from `tabPayment Entry Deduction` d join `tabPayment Entry` p on p.name = d.parent
 		where p.docstatus = 1 and d.account = %s and exists (select 1 from `tabPayment Entry Reference` r
@@ -883,20 +883,40 @@ def _bill_discount(invoice):
 		where j.docstatus = 1 and j.user_remark like %s and a.reference_type = 'Sales Invoice' and a.reference_name = %s""",
 		(SCAN_TAG + " Discount%", invoice))[0][0])
 	back = flt(frappe.db.sql(
-		"""select sum(a.credit_in_account_currency) from `tabJournal Entry Account` a join `tabJournal Entry` j on j.name = a.parent
+		"""select sum(a.credit_in_account_currency - a.debit_in_account_currency) from `tabJournal Entry Account` a
+		join `tabJournal Entry` j on j.name = a.parent
 		where j.docstatus = 1 and a.account = %s and j.user_remark like %s""",
 		(DISCOUNT_ACCOUNT, "{0} Return adjust%(bill {1})%".format(SCAN_TAG, invoice)))[0][0])
-	return max(flt(given - back, 2), 0)
+	return flt(given, 2), flt(back, 2)
+
+
+def _discount_share(si, amount):
+	"""The part of the bill's discount that goes with `amount` worth of returned goods (call before the credit
+	note is submitted). Discount is spread over the whole bill, so returning a third of the goods takes back a
+	third of the discount; the last return takes back whatever is left."""
+	given, back = _bill_discount(si.name)
+	left = max(flt(given - back, 2), 0)
+	total = abs(flt(si.rounded_total or si.grand_total))
+	if not left or not total:
+		return 0
+	before = abs(flt(frappe.db.sql(
+		"""select sum(if(rounded_total != 0, rounded_total, grand_total)) from `tabSales Invoice`
+		where is_return = 1 and return_against = %s and docstatus = 1""", (si.name,))[0][0]))
+	if before + amount >= total - 0.99:
+		return left
+	return min(flt(round(given * amount / total)), left)
 
 
 def _finish_return(ret, si, mode):
-	"""Submit the credit note and settle it. If its value is more than what is still due on the bill, the credit
-	note stands on its own and is settled in this order: (1) against what is still due on the bill, (2) by taking
-	back the discount given on the bill, (3) what is left is the customer's money: paid back in cash, or kept as
-	credit in his account. A cash refund by staff waits as their pending entry, so it comes off the cash they
-	hand over to the owner."""
+	"""Submit the credit note and settle it. The bill's discount comes back in proportion to the goods returned.
+	If the credit note is worth more than what is still due on the bill it stands on its own and is settled in
+	this order: (1) against what is still due on the bill, (2) the discount coming back, (3) what is left is the
+	customer's money: paid back in cash, or kept as credit in his account. Otherwise it lowers the bill's due and
+	the discount coming back is added to it. A cash refund by staff waits as their pending entry, so it comes off
+	the cash they hand over to the owner."""
 	due = max(flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount")), 0)
 	amount = abs(flt(ret.rounded_total or ret.grand_total))
+	share = _discount_share(si, amount)
 	own = amount > due + 0.99
 	if ret.meta.has_field("update_outstanding_for_self"):
 		ret.update_outstanding_for_self = 1 if own else 0
@@ -904,32 +924,38 @@ def _finish_return(ret, si, mode):
 	ret.flags.ignore_permissions = True
 	ret.save()
 	ret.submit()
-	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": amount, "mode": "bill"}
-	if not own:
-		return out
-	ret.reload()
-	left = abs(flt(ret.outstanding_amount))
-	to_bill = flt(min(due, left), 2)
-	to_disc = flt(min(_bill_discount(si.name), left - to_bill), 2)
+	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": amount, "mode": "bill", "discount_back": share}
+	to_bill = to_disc_cn = 0
+	left = 0
+	if own:
+		ret.reload()
+		left = abs(flt(ret.outstanding_amount))
+		to_bill = flt(min(due, left), 2)
+		to_disc_cn = flt(min(share, left - to_bill), 2)
+	disc_on_bill = flt(share - to_disc_cn, 2)  # discount coming back that the customer still has to pay on the bill
 	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else frappe.get_cached_value("Company", si.company, "cost_center")
-	if to_bill + to_disc > 0.005:
-		rows = [{"account": si.debit_to, "party_type": "Customer", "party": si.customer, "cost_center": cc,
-			"debit_in_account_currency": flt(to_bill + to_disc, 2), "reference_type": "Sales Invoice", "reference_name": ret.name}]
-		if to_bill:
-			rows.append({"account": si.debit_to, "party_type": "Customer", "party": si.customer, "cost_center": cc,
-				"credit_in_account_currency": to_bill, "reference_type": "Sales Invoice", "reference_name": si.name})
-		if to_disc:
-			rows.append({"account": DISCOUNT_ACCOUNT, "cost_center": cc, "credit_in_account_currency": to_disc})
+	party = {"account": si.debit_to, "party_type": "Customer", "party": si.customer, "cost_center": cc}
+	rows = []
+	if to_bill + to_disc_cn > 0.005:
+		rows.append(dict(party, debit_in_account_currency=flt(to_bill + to_disc_cn, 2), reference_type="Sales Invoice", reference_name=ret.name))
+	on_bill = flt(to_bill - disc_on_bill, 2)
+	if on_bill > 0.005:
+		rows.append(dict(party, credit_in_account_currency=on_bill, reference_type="Sales Invoice", reference_name=si.name))
+	elif on_bill < -0.005:
+		rows.append(dict(party, debit_in_account_currency=-on_bill, reference_type="Sales Invoice", reference_name=si.name))
+	if share > 0.005:
+		rows.append({"account": DISCOUNT_ACCOUNT, "cost_center": cc, "credit_in_account_currency": share})
+	if rows:
 		je = frappe.get_doc({"doctype": "Journal Entry", "voucher_type": "Journal Entry", "company": si.company,
 			"posting_date": nowdate(), "accounts": rows,
 			"user_remark": "{0} Return adjust {1} (bill {2}): baqi bill Rs {3}, discount wapis Rs {4}".format(
-				SCAN_TAG, ret.name, si.name, to_bill, to_disc)})
+				SCAN_TAG, ret.name, si.name, to_bill, share)})
 		je.flags.ignore_permissions = True
 		je.insert()
 		je.submit()
 		out["adjust"] = je.name
-	extra = flt(left - to_bill - to_disc, 2)
-	out["refund"] = extra
+	extra = flt(left - to_bill - to_disc_cn, 2)
+	out["refund"] = max(extra, 0)
 	if extra <= 0.005:
 		return out
 	out["mode"] = mode if mode in ("cash", "credit") else "credit"
