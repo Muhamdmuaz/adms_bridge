@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.15.1): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.16): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -176,7 +176,7 @@ def open_projects(txt=None):
 		sos = frappe.get_all(
 			"Sales Order",
 			filters={"project": p.name, "docstatus": 1, "status": ["not in", ["Closed", "Completed"]]},
-			fields=["name", "customer", "customer_name", "transaction_date"],
+			fields=["name", "customer", "customer_name", "transaction_date", "per_delivered", "status"],
 			order_by="transaction_date asc",
 		)
 		if not sos:
@@ -189,7 +189,7 @@ def open_projects(txt=None):
 			for it in frappe.get_all(
 				"Sales Order Item",
 				filters={"parent": s.name, "parenttype": "Sales Order"},
-				fields=["name", "item_code", "description", "qty", "uom", "bom_no"],
+				fields=["name", "item_code", "description", "qty", "uom", "bom_no", "delivered_qty", "stock_qty", "conversion_factor"],
 				order_by="idx asc",
 			):
 				bom = it.bom_no or frappe.db.get_value("Item", it.item_code, "default_bom")
@@ -197,6 +197,7 @@ def open_projects(txt=None):
 					"Work Order",
 					filters={"sales_order_item": it.name, "docstatus": ["<", 2]},
 					fields=["name", "docstatus", "status"],
+					order_by="creation asc",
 				)
 				bundles = []
 				for w in wos:
@@ -214,7 +215,17 @@ def open_projects(txt=None):
 						"text": _lines_text(it.description),
 						"qty": flt(it.qty, 3),
 						"uom": it.uom,
-						"can_scan": bool(bom),
+						"can_scan": bool(bom) and not any(w.docstatus == 1 for w in wos),
+						"complete_wo": next(
+							(
+								w.name
+								for w in wos
+								if (w.docstatus == 0 and bundles)
+								or (w.docstatus == 1 and w.status in ("Not Started", "In Process"))
+							),
+							None,
+						),
+						"pending": max(flt(it.qty) - flt(it.delivered_qty), 0),
 						"work_orders": [
 							{"name": w.name, "docstatus": w.docstatus, "status": w.status} for w in wos
 						],
@@ -229,6 +240,7 @@ def open_projects(txt=None):
 				"customer_name": sos[0].customer_name,
 				"date": str(sos[0].transaction_date),
 				"sales_orders": [s.name for s in sos],
+				"can_deliver": any(flt(s.per_delivered) < 100 for s in sos),
 				"lines": lines,
 			}
 		)
@@ -422,6 +434,154 @@ def _save_project(so_item, lines):
 		"project": so.project,
 		"lines": [(p.bundle_id, p.pieces, p.sqft) for p in picks],
 	}
+
+
+# ---------------------------------------------------------------- new customer (sale)
+
+def _normalize_phone(phone):
+	d = re.sub(r"\D", "", phone or "")
+	if d.startswith("0092"):
+		d = d[4:]
+	if d.startswith("92") and len(d) == 12:
+		d = "0" + d[2:]
+	if len(d) == 10 and d.startswith("3"):
+		d = "0" + d
+	if not re.fullmatch(r"03\d{9}", d):
+		frappe.throw(_("Phone number sahi likhein, jaise 03001234567."))
+	return d
+
+
+@frappe.whitelist()
+def create_customer(customer_name, phone):
+	"""New customer whose ID is the phone number. If that number is already a customer, it is returned
+	with exists=True (nothing is created)."""
+	_check_role()
+	customer_name = (customer_name or "").strip()
+	if not customer_name:
+		frappe.throw(_("Customer ka naam likhein."))
+	ph = _normalize_phone(phone)
+	fields = ["name", "customer_name", "mobile_no"]
+	existing = frappe.db.get_value("Customer", ph, fields, as_dict=True)
+	if not existing:
+		hit = frappe.get_all(
+			"Customer", filters={"mobile_no": ["in", [ph, "+92" + ph[1:], "92" + ph[1:], "+92-" + ph[1:]]]},
+			fields=fields, limit_page_length=1,
+		)
+		existing = hit[0] if hit else None
+	if existing:
+		return {"exists": True, "customer": existing}
+	doc = frappe.new_doc("Customer")
+	doc.customer_name = customer_name
+	doc.customer_type = "Individual"
+	doc.mobile_no = ph
+	for field, setting in (("customer_group", "customer_group"), ("territory", "territory")):
+		default = frappe.db.get_single_value("Selling Settings", setting)
+		if default:
+			doc.set(field, default)
+	doc.insert(set_name=ph)
+	return {"exists": False, "customer": {"name": doc.name, "customer_name": doc.customer_name, "mobile_no": ph}}
+
+
+# ---------------------------------------------------------------- finish a job, return waste, deliver
+
+WASTE_ITEM = "Waste-Veneer"
+WASTE_WAREHOUSE = "Veneer Department - UTPL"
+
+
+def _parse_inch(v):
+	"""Their size notation: '40-3' or '40.3' means 40 3/8 inch; anything else is read as a plain number."""
+	txt = str(v if v is not None else "").strip()
+	m = re.fullmatch(r"(\d+)(?:[-.]([0-7]))?", txt)
+	if m:
+		return flt(m.group(1)) + (flt(m.group(2)) / 8 if m.group(2) else 0)
+	return flt(txt)
+
+
+@frappe.whitelist()
+def complete_job(work_order, waste=None):
+	"""Submit the Work Order, transfer its bundles and finish it. `waste` = [{item_code, bundle_id, L, W, pieces}]
+	comes back into stock as Waste-Veneer (SQFT) in the Veneer Department, valued at the bundles' average rate."""
+	_check_role()
+	if isinstance(waste, str):
+		waste = json.loads(waste or "[]")
+	wo = frappe.get_doc("Work Order", work_order)
+	if wo.docstatus == 2 or wo.status in ("Completed", "Stopped", "Closed", "Cancelled"):
+		frappe.throw(_("Work Order {0} pehle hi {1} hai.").format(wo.name, wo.status))
+	if not wo.get("custom_bundles"):
+		frappe.throw(_("Is Work Order mein koi bundle scan nahi hua."))
+
+	lines = []
+	for w in waste or []:
+		L, W, pcs = _parse_inch(w.get("L")), _parse_inch(w.get("W")), flt(w.get("pieces"))
+		if L <= 0 or W <= 0 or pcs <= 0:
+			continue
+		lines.append(frappe._dict(item_code=w.get("item_code"), bundle_id=w.get("bundle_id"), L=L, W=W, pieces=pcs,
+			sqft=flt(L * W * pcs / 144, 3)))
+	waste_sqft = flt(sum(x.sqft for x in lines), 3)
+	used = flt(sum(flt(b.sqft) for b in wo.custom_bundles), 3)
+	if waste_sqft >= used:
+		frappe.throw(_("Waste ({0} sqft) bundles ke veneer ({1} sqft) se zyada nahi ho sakta.").format(waste_sqft, used))
+
+	from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+	out = {"work_order": wo.name}
+	if wo.docstatus == 0:
+		wo.submit()
+	wo.reload()
+	if not wo.skip_transfer and flt(wo.material_transferred_for_manufacturing) < flt(wo.qty):
+		tr = frappe.get_doc(make_stock_entry(wo.name, "Material Transfer for Manufacture",
+			flt(wo.qty) - flt(wo.material_transferred_for_manufacturing)))
+		tr.insert()
+		tr.submit()
+		out["transfer"] = tr.name
+	wo.reload()
+	mf = frappe.get_doc(make_stock_entry(wo.name, "Manufacture", flt(wo.qty) - flt(wo.produced_qty)))
+	mf.insert()  # the "Stock Entry - Work Order Bundles" script puts the scanned bundles in the veneer rows
+	if lines:
+		raw = [d for d in mf.items if d.s_warehouse and not d.is_finished_item and not d.is_scrap_item]
+		qty = sum(flt(d.transfer_qty) for d in raw)
+		rate = flt(sum(flt(d.basic_amount) for d in raw) / qty, 4) if qty else 0
+		wood = {b.bundle_id: _wood(frappe.db.get_value("Item", b.item_code, "item_name") or b.item_code) for b in wo.custom_bundles}
+		parts = ["{0} {1:g} x {2:g} x {3:g}".format(wood.get(x.bundle_id) or _wood(x.item_code or ""), x.L, x.W, x.pieces) for x in lines]
+		note = "Waste from {0}{1}: {2}".format(wo.name, " (" + wo.project + ")" if wo.project else "", "; ".join(parts))
+		mf.append("items", {
+			"item_code": WASTE_ITEM,
+			"qty": waste_sqft,
+			"transfer_qty": waste_sqft,
+			"uom": frappe.db.get_value("Item", WASTE_ITEM, "stock_uom") or "SQFT",
+			"stock_uom": frappe.db.get_value("Item", WASTE_ITEM, "stock_uom") or "SQFT",
+			"conversion_factor": 1,
+			"t_warehouse": WASTE_WAREHOUSE,
+			"is_scrap_item": 1,
+			"set_basic_rate_manually": 1 if rate else 0,
+			"basic_rate": rate,
+			"allow_zero_valuation_rate": 0 if rate else 1,
+			"description": note,
+		})
+		mf.remarks = note
+		mf.save()
+	mf.submit()
+	out["manufacture"] = mf.name
+	out["waste_sqft"] = waste_sqft
+	out["used_sqft"] = used
+	return out
+
+
+@frappe.whitelist()
+def deliver(sales_order, so_items=None):
+	"""Delivery Note for the chosen lines (Sales Order Item names) of a Sales Order, submitted."""
+	_check_role()
+	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+
+	chosen = json.loads(so_items) if isinstance(so_items, str) else so_items
+	dn = make_delivery_note(sales_order)
+	if chosen is not None:
+		dn.set("items", [d for d in dn.items if d.so_detail in set(chosen)])
+	if not dn.items:
+		frappe.throw(_("Deliver karne ke liye koi line nahi bachi."))
+	dn.insert()
+	dn.submit()
+	return {"doctype": "Delivery Note", "name": dn.name}
 
 
 # ---------------------------------------------------------------- print helper
