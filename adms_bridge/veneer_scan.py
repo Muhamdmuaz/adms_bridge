@@ -175,7 +175,7 @@ def open_projects(txt=None):
 	for p in projects:
 		sos = frappe.get_all(
 			"Sales Order",
-			filters={"project": p.name, "docstatus": 1, "status": ["not in", ["Closed", "Completed"]]},
+			filters={"project": p.name, "docstatus": 1, "status": ["!=", "Closed"]},
 			fields=["name", "customer", "customer_name", "transaction_date", "per_delivered", "status"],
 			order_by="transaction_date asc",
 		)
@@ -215,7 +215,7 @@ def open_projects(txt=None):
 						"text": _lines_text(it.description),
 						"qty": flt(it.qty, 3),
 						"uom": it.uom,
-						"can_scan": bool(bom) and not any(w.docstatus == 1 for w in wos),
+						"can_scan": bool(bom) and s.status != "Completed" and not any(w.docstatus == 1 for w in wos),
 						"complete_wo": next(
 							(
 								w.name
@@ -241,6 +241,14 @@ def open_projects(txt=None):
 				"date": str(sos[0].transaction_date),
 				"sales_orders": [s.name for s in sos],
 				"can_deliver": any(flt(s.per_delivered) < 100 for s in sos),
+				"can_close": all(flt(s.per_delivered) >= 99.99 for s in sos)
+				and not any(l["complete_wo"] for l in lines),
+				"outstanding": flt(
+					frappe.db.sql(
+						"select sum(outstanding_amount) from `tabSales Invoice` where project = %s and docstatus = 1",
+						(p.name,),
+					)[0][0]
+				),
 				"lines": lines,
 			}
 		)
@@ -582,6 +590,25 @@ def deliver(sales_order, so_items=None):
 	dn.insert()
 	dn.submit()
 	return {"doctype": "Delivery Note", "name": dn.name}
+
+
+@frappe.whitelist()
+def close_project(project):
+	"""Mark the project Completed once everything on its Sales Orders is delivered and no job is left open."""
+	_check_role()
+	sos = frappe.get_all("Sales Order", filters={"project": project, "docstatus": 1, "status": ["!=", "Closed"]},
+		fields=["name", "per_delivered"])
+	left = [s.name for s in sos if flt(s.per_delivered) < 99.99]
+	if left:
+		frappe.throw(_("Abhi deliver nahi hua: {0}").format(", ".join(left)))
+	open_wo = frappe.get_all("Work Order", filters={"project": project, "docstatus": ["<", 2],
+		"status": ["not in", ["Completed", "Stopped", "Closed"]]}, pluck="name")
+	if open_wo:
+		frappe.throw(_("Pehle ye Work Order mukammal karein: {0}").format(", ".join(open_wo)))
+	doc = frappe.get_doc("Project", project)
+	doc.status = "Completed"
+	doc.save()
+	return {"doctype": "Project", "name": doc.name, "status": doc.status}
 
 
 # ---------------------------------------------------------------- print helper

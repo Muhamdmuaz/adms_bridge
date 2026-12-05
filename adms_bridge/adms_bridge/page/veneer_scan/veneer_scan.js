@@ -106,7 +106,9 @@ class VeneerScan {
 				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span></div>
 				<div class="vs-muted">${this.esc(p.project)} &middot; ${this.esc(p.project_name)} &middot; ${frappe.datetime.str_to_user(p.date)}</div>
 				${lines}
-				${p.can_deliver ? `<div class="vs-line"><button class="btn btn-default btn-sm vs-deliver" data-p="${i}">${__("Deliver")}</button></div>` : ""}</div>`;
+				${p.can_deliver || p.can_close ? `<div class="vs-line vs-btns">
+					${p.can_deliver ? `<button class="btn btn-default btn-sm vs-deliver" data-p="${i}">${__("Deliver")}</button>` : ""}
+					${p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Close")}</button>` : ""}</div>` : ""}</div>`;
 		}).join(""));
 		$list.find(".vs-complete").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
@@ -116,6 +118,7 @@ class VeneerScan {
 			this.view = "complete";
 			this.render();
 		});
+		$list.find(".vs-close").on("click", (e) => this.close_project(rows[cint($(e.currentTarget).attr("data-p"))]));
 		$list.find(".vs-deliver").on("click", (e) => {
 			this.target = rows[cint($(e.currentTarget).attr("data-p"))];
 			this.view = "deliver";
@@ -333,10 +336,19 @@ class VeneerScan {
 			<div class="vs-center"><a class="btn btn-default" href="${url}">${this.esc(r.doctype)}: ${this.esc(r.name)}</a>
 				${(r.others || []).map((n) => `<a class="btn btn-default" href="/app/delivery-note/${encodeURIComponent(n)}">${this.esc(n)}</a>`).join(" ")}</div>
 			${r.kind === "complete" && this.target && this.target.can_deliver ? `<button class="btn vs-big vs-blue vs-todeliver">${__("Ab Deliver karein")}</button>` : ""}
+			${r.kind === "deliver" ? `<button class="btn vs-big vs-dark vs-afterdeliver">${__("Project Close karein")}<small>${__("Agar is project ka sab kuch deliver ho gaya")}</small></button>` : ""}
 			${r.kind ? "" : `<button class="btn vs-big vs-dark vs-again">${__("Isi ke liye aur scan")}</button>`}
 			<button class="btn vs-big vs-light vs-new">${__("Naya scan (shuru se)")}</button>`);
 		this.$root.find(".vs-again").on("click", () => { this.lines = []; this.view = "scan"; this.render(); });
 		this.$root.find(".vs-todeliver").on("click", () => this.reload_target_and_deliver());
+		this.$root.find(".vs-afterdeliver").on("click", () => {
+			const proj = this.target.project;
+			frappe.call({ method: VS_API + "open_projects", args: { txt: proj } }).then((x) => {
+				const p = (x.message || []).find((y) => y.project === proj);
+				if (!p || !p.can_close) { frappe.msgprint(__("Is project mein abhi kuch deliver ya mukammal hona baqi hai.")); return; }
+				this.close_project(p);
+			});
+		});
 		this.$root.find(".vs-new").on("click", () => { this.reset(); this.render(); });
 	}
 
@@ -348,6 +360,22 @@ class VeneerScan {
 			this.target = p;
 			this.view = "deliver";
 			this.render();
+		});
+	}
+
+	close_project(p) {
+		const due = flt(p.outstanding);
+		const msg = `${__("Project")} <b>${this.esc(p.project)}</b> (${this.esc(p.customer_name)}) ${__("close ho jayega")}.`
+			+ (due > 0 ? `<br><br><span class="vs-warn-txt">${__("Customer par abhi {0} baqi hain.", [format_currency(due)])}</span><br>${__("Phir bhi close karein?")}` : "");
+		frappe.confirm(msg, () => {
+			frappe.call({ method: VS_API + "close_project", args: { project: p.project }, freeze: true }).then((r) => {
+				if (!r.message) return;
+				frappe.show_alert({ message: __("Project {0} close ho gaya", [p.project]), indicator: "green" }, 5);
+				this.reset();
+				this.mode = "project";
+				this.view = "pick";
+				this.render();
+			});
 		});
 	}
 
