@@ -24,6 +24,10 @@ scheduler_events = {
 	],
 }
 
+jinja = {
+	"methods": ["adms_bridge.veneer_scan.qr_svg"],
+}
+
 doc_events = {
 	"Employee": {
 		"on_update": "adms_bridge.adms.commands.employee_changed",
