@@ -270,43 +270,57 @@ def customers(txt=None):
 	)
 
 
+def _strips(ln):
+	"""Clapper strips on a line: {sl, sw, sc, rft} (length/width in inch, their notation allowed), or None."""
+	st = ln.get("strips")
+	if not st:
+		return None
+	sl, sw, sc = _parse_inch(st.get("sl")), _parse_inch(st.get("sw")), flt(st.get("sc"))
+	if sl <= 0 or sw <= 0 or sc <= 0:
+		frappe.throw(_("Strips ki lambai, chaurai aur ginti teeno likhein."))
+	return frappe._dict(sl=sl, sw=sw, sc=sc, rft=flt(sc * sl / 12, 3))
+
+
 def _clean_lines(lines, exclude=None):
-	"""Merge repeated bundles, re-check what is left and work out SQFT on the server."""
+	"""Check every line against what is left in its bundle and work out SQFT on the server. Lines of the same
+	bundle are kept apart (one may be strips) but their pieces are checked together."""
 	if isinstance(lines, str):
 		lines = json.loads(lines)
-	merged = {}
-	order = []
+	rows = []
 	for ln in lines or []:
-		bid = _bundle_id(ln.get("bundle_id"))
 		pcs = flt(ln.get("pieces"))
 		if pcs <= 0:
 			continue
-		if bid not in merged:
-			merged[bid] = 0
-			order.append(bid)
-		merged[bid] += pcs
-	if not order:
+		rows.append(frappe._dict(bundle_id=_bundle_id(ln.get("bundle_id")), pieces=pcs, strips=_strips(ln)))
+	if not rows:
 		frappe.throw(_("Koi bundle ya pieces nahi diye."))
-	out = []
-	bad = []
-	for bid in order:
-		info = _bundle_info(bid, exclude)
-		pcs = merged[bid]
+	infos, bad = {}, []
+	for r in rows:
+		if r.bundle_id not in infos:
+			infos[r.bundle_id] = _bundle_info(r.bundle_id, exclude)
+	for bid, info in infos.items():
+		total = sum(r.pieces for r in rows if r.bundle_id == bid)
 		if info.disabled:
 			bad.append(_("Bundle {0} disabled hai.").format(bid))
-			continue
-		if pcs > flt(info.avail_pieces) + 0.05:
-			bad.append(
-				_("Bundle {0}: {1} pieces likhe, sirf {2} bache hain.").format(
-					info.bundle_no or bid, frappe.format(pcs), frappe.format(info.avail_pieces)
-				)
-			)
-			continue
-		info.pieces = pcs
-		info.sqft = _sqft_for(info, pcs)
-		out.append(info)
+		elif total > flt(info.avail_pieces) + 0.05:
+			bad.append(_("Bundle {0}: {1} pieces likhe, sirf {2} bache hain.").format(
+				info.bundle_no or bid, frappe.format(total), frappe.format(info.avail_pieces)))
 	if bad:
 		frappe.throw("<br>".join(bad))
+	out = []
+	for bid, info in infos.items():
+		mine = [r for r in rows if r.bundle_id == bid]
+		total = sum(r.pieces for r in mine)
+		total_sqft = _sqft_for(info, total)
+		given = 0
+		for k, r in enumerate(mine):
+			line = frappe._dict(info)
+			line.pieces = r.pieces
+			line.strips = r.strips
+			# the last line of a bundle takes the remainder so the bundle's total comes out exact
+			line.sqft = flt(total_sqft - given, 3) if k == len(mine) - 1 else flt(r.pieces * flt(info.psq), 3)
+			given += line.sqft
+			out.append(line)
 	return out
 
 
@@ -340,6 +354,7 @@ def _save_sale(customer, lines):
 	if frappe.db.exists("Cost Center", VENEER_CC):
 		si.cost_center = VENEER_CC
 	for p in picks:
+		wood = frappe.utils.escape_html(_wood(p.item_name))
 		row = {
 			"item_code": p.item_code,
 			"qty": p.sqft,
@@ -350,14 +365,25 @@ def _save_sale(customer, lines):
 			"batch_no": p.bundle_id,
 			"custom_pieces": p.pieces,
 			"description": '<div class="ql-editor read-mode"><p>{0}</p><p>{1:g} x {2:g} x {3:g} = {4:g}</p></div>'.format(
-				frappe.utils.escape_html(_wood(p.item_name)), p.L, p.W, p.pieces, p.sqft
+				wood, p.L, p.W, p.pieces, p.sqft
 			),
 		}
+		if p.strips:
+			# billed per running foot; stock still gives out the full pieces that were cut
+			st = p.strips
+			row.update({
+				"qty": st.rft,
+				"uom": "RFT",
+				"conversion_factor": flt(p.sqft / st.rft, 9),
+				"description": '<div class="ql-editor read-mode"><p>{0} Strips</p><p>{1:g} x {2:g} x {3:g} = {4:g} RFT</p></div>'.format(
+					wood, st.sl, st.sw, st.sc, st.rft
+				),
+			})
 		if frappe.db.exists("Cost Center", VENEER_CC):
 			row["cost_center"] = VENEER_CC
 		si.append("items", row)
 	si.insert()
-	return {"doctype": "Sales Invoice", "name": si.name, "lines": [(p.bundle_id, p.pieces, p.sqft) for p in picks]}
+	return {"doctype": "Sales Invoice", "name": si.name, "lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft")) for p in picks]}
 
 
 def _save_project(so_item, lines):
@@ -391,10 +417,13 @@ def _save_project(so_item, lines):
 	# the service BOMs list the service itself as raw material: drop that placeholder row
 	wo.set("required_items", [r for r in wo.required_items if r.item_code != wo.production_item])
 	for p in picks:
+		note = " | strips {0:g} x {1:g} x {2:g}".format(p.strips.sl, p.strips.sw, p.strips.sc) if p.strips else ""
 		row = next((b for b in wo.custom_bundles if b.bundle_id == p.bundle_id), None)
 		if row:
 			row.pieces = flt(row.pieces) + p.pieces
 			row.sqft = flt(flt(row.sqft) + p.sqft, 3)
+			if note:
+				row.size = ((row.size or "") + note)[:140]
 		else:
 			wo.append(
 				"custom_bundles",
@@ -402,7 +431,7 @@ def _save_project(so_item, lines):
 					"item_code": p.item_code,
 					"bundle_id": p.bundle_id,
 					"bundle_no": p.bundle_no,
-					"size": "{0:g} x {1:g}".format(p.L, p.W),
+					"size": ("{0:g} x {1:g}".format(p.L, p.W) + note)[:140],
 					"pieces": p.pieces,
 					"sqft": p.sqft,
 					"warehouse": p.warehouse,
