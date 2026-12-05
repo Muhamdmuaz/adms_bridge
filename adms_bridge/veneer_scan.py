@@ -542,7 +542,7 @@ def complete_job(work_order, waste=None):
 	mf = frappe.get_doc(make_stock_entry(wo.name, "Manufacture", flt(wo.qty) - flt(wo.produced_qty)))
 	mf.insert()  # the "Stock Entry - Work Order Bundles" script puts the scanned bundles in the veneer rows
 	if lines:
-		raw = [d for d in mf.items if d.s_warehouse and not d.is_finished_item and not d.is_scrap_item]
+		raw = [d for d in mf.items if d.s_warehouse and not d.is_finished_item and not d.get("secondary_item_type")]
 		qty = sum(flt(d.transfer_qty) for d in raw)
 		rate = flt(sum(flt(d.basic_amount) for d in raw) / qty, 4) if qty else 0
 		wood = {b.bundle_id: _wood(frappe.db.get_value("Item", b.item_code, "item_name") or b.item_code) for b in wo.custom_bundles}
@@ -556,8 +556,11 @@ def complete_job(work_order, waste=None):
 			"stock_uom": frappe.db.get_value("Item", WASTE_ITEM, "stock_uom") or "SQFT",
 			"conversion_factor": 1,
 			"t_warehouse": WASTE_WAREHOUSE,
-			"is_scrap_item": 1,
-			"set_basic_rate_manually": 1 if rate else 0,
+			# v16: a scrap output is a secondary item; "Manual" keeps our rate and takes its value
+			# out of the finished good's cost
+			"secondary_item_type": "Scrap",
+			"valuation_type": "Manual",
+			"set_basic_rate_manually": 1,
 			"basic_rate": rate,
 			"allow_zero_valuation_rate": 0 if rate else 1,
 			"description": note,
