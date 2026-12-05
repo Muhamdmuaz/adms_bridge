@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.20): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.21): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -81,7 +81,7 @@ def reserved_for(batch, exclude=None):
 	for r in frappe.db.sql(
 		"""select s.name, sum(i.stock_qty) from `tabSales Invoice Item` i
 		join `tabSales Invoice` s on s.name = i.parent
-		where i.batch_no = %s and s.docstatus = 0 and s.update_stock = 1
+		where i.batch_no = %s and s.docstatus = 0 and s.update_stock = 1 and s.is_return = 0
 		group by s.name""",
 		(batch,),
 	):
@@ -691,12 +691,13 @@ def _is_cut_row(row):
 
 
 def _returned(invoice):
-	"""{original row name: (pieces returned, stock qty returned)} from submitted returns of `invoice`."""
+	"""{original row name: (pieces returned, stock qty returned)} from returns of `invoice`, counting the ones
+	still waiting for the owner too (so the same pieces cannot be returned twice)."""
 	out = {}
 	for r in frappe.db.sql(
 		"""select i.sales_invoice_item, i.custom_pieces, i.stock_qty, i.batch_no from `tabSales Invoice Item` i
 		join `tabSales Invoice` s on s.name = i.parent
-		where s.is_return = 1 and s.return_against = %s and s.docstatus = 1""",
+		where s.is_return = 1 and s.return_against = %s and s.docstatus < 2""",
 		(invoice,),
 		as_dict=True,
 	):
@@ -714,6 +715,7 @@ def sale_history(txt=None):
 	if txt:
 		cond = "and (s.name like %s or s.customer like %s or s.customer_name like %s or i.batch_no like %s)"
 		args = [f"%{txt}%"] * 4
+	owner = _is_owner()
 	names = frappe.db.sql(
 		f"""select distinct s.name from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
 		where s.docstatus < 2 and s.is_return = 0 and ifnull(i.batch_no, '') != '' {cond}
@@ -744,6 +746,8 @@ def sale_history(txt=None):
 				"can_return": bool(r.batch_no) and si.docstatus == 1 and not project_sale and not _is_cut_row(r),
 				"cut": _is_cut_row(r),
 			})
+			if owner:  # purchase cost per this row's unit, shown to the owner only
+				items[-1]["cost"] = flt(_batch_cost(r.batch_no) * (flt(r.conversion_factor) or 1), 2) if r.batch_no else 0
 		out.append({
 			"name": si.name,
 			"date": str(si.posting_date),
@@ -754,6 +758,7 @@ def sale_history(txt=None):
 			"total": flt(si.rounded_total or si.grand_total),
 			"outstanding": flt(si.outstanding_amount),
 			"pending_amount": _pending_total(si.name) if si.docstatus == 1 else 0,
+			"return_pending": frappe.get_all("Sales Invoice", filters={"is_return": 1, "return_against": si.name, "docstatus": 0}, pluck="name"),
 			"project_sale": project_sale,
 			"sold_by": _user_label(si.owner),
 			"payments": _payments(si.name) if si.docstatus == 1 else [],
@@ -848,43 +853,93 @@ def make_return(invoice, lines, refund=None):
 	self_outstanding = flt(si.outstanding_amount) < amount - 0.99
 	if self_outstanding and refund not in ("cash", "credit"):
 		return {"ask": True, "amount": amount, "outstanding": flt(si.outstanding_amount)}
-	if ret.meta.has_field("update_outstanding_for_self"):
-		ret.update_outstanding_for_self = 1 if self_outstanding else 0
+	mode = refund if self_outstanding else "bill"
 	ret.posting_date = nowdate()
 	ret.set_posting_time = 1
-	ret.remarks = "Veneer return against {0}".format(si.name)
+	ret.remarks = "{0} Return against {1} - refund:{2} - by {3}".format(SCAN_TAG, si.name, mode, _user_label(frappe.session.user))
+	if not _is_owner():
+		# staff: the credit note waits as a draft; the owner ticks it after checking the pieces
+		ret.flags.ignore_permissions = True
+		ret.insert()
+		_notify_owners(_("Confirm karein: {0} ne return likha: {1} ({2}), Rs {3}{4}").format(
+			_user_label(frappe.session.user), ret.name, si.customer_name,
+			frappe.utils.fmt_money(abs(flt(ret.rounded_total or ret.grand_total)), precision=0),
+			", cash wapis diye" if mode == "cash" else ""), "Sales Invoice", ret.name)
+		return {"doctype": "Sales Invoice", "name": ret.name, "amount": abs(flt(ret.rounded_total or ret.grand_total)),
+			"mode": mode, "pending": True}
 	ret.insert()
-	ret.submit()
-	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": abs(flt(ret.rounded_total or ret.grand_total)),
-		"mode": ("bill" if not self_outstanding else refund)}
+	return _finish_return(ret, si, mode)
 
-	if self_outstanding and refund == "cash":
+
+def _finish_return(ret, si, mode):
+	"""Submit the credit note; a cash refund is booked from Cash. If staff gave the cash, the refund waits as their
+	pending entry so it comes off the cash they hand over to the owner."""
+	amount = abs(flt(ret.rounded_total or ret.grand_total))
+	self_outstanding = flt(si.outstanding_amount) < amount - 0.99
+	if not self_outstanding:
+		mode = "bill"
+	elif mode not in ("cash", "credit"):
+		mode = "credit"
+	if ret.meta.has_field("update_outstanding_for_self"):
+		ret.update_outstanding_for_self = 1 if self_outstanding else 0
+	ret.set_posting_time = 1
+	ret.flags.ignore_permissions = True
+	ret.save()
+	ret.submit()
+	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": amount, "mode": mode}
+	if mode == "cash":
 		ret.reload()
 		back_amt = abs(flt(ret.outstanding_amount))
 		cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+		by_staff = ret.owner != frappe.session.user
 		pe = frappe.get_doc({
 			"doctype": "Payment Entry", "payment_type": "Pay", "company": si.company, "posting_date": nowdate(),
-			"mode_of_payment": "Cash", "party_type": "Customer", "party": si.customer,
+			"mode_of_payment": "Cash", "party_type": "Customer", "party": si.customer, "owner": ret.owner,
 			"paid_from": MAIN_CASH, "paid_to": si.debit_to, "paid_amount": back_amt, "received_amount": back_amt,
 			"reference_no": ret.name, "reference_date": nowdate(), "cost_center": cc, "custom_remarks": 1,
 			"remarks": "{0} Cash wapis - veneer return {1} (bill {2}) by {3}".format(SCAN_TAG, ret.name, si.name,
-				_user_label(frappe.session.user)),
+				_user_label(ret.owner)),
 			"references": [{"reference_doctype": "Sales Invoice", "reference_name": ret.name, "allocated_amount": -back_amt}],
 		})
 		pe.flags.ignore_permissions = True
 		pe.insert()
-		if _is_owner():
-			pe.submit()
-		else:
+		if by_staff:
 			out["cash_pending"] = True
-			_notify_owners(_("Confirm karein: {0} ne return par Rs {1} cash wapis diye - {2}").format(
-				_user_label(frappe.session.user), frappe.utils.fmt_money(abs(pe.paid_amount), precision=0), si.customer_name),
-				"Payment Entry", pe.name)
+		else:
+			pe.submit()
 		out["payment"] = pe.name
-	if not _is_owner():
-		_notify_owners(_("{0} ne veneer return kiya: {1} ({2}), Rs {3}").format(_user_label(frappe.session.user), ret.name,
-			si.customer_name, frappe.utils.fmt_money(out["amount"], precision=0)), "Sales Invoice", ret.name)
 	return out
+
+
+@frappe.whitelist()
+def confirm_return(credit_note):
+	"""Owner only: pieces checked -> submit the staff's credit note (stock goes back into the bundles)."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Sirf owner confirm kar sakta hai."), frappe.PermissionError)
+	ret = frappe.get_doc("Sales Invoice", credit_note)
+	if ret.docstatus != 0 or not ret.is_return or not (ret.remarks or "").startswith(SCAN_TAG):
+		frappe.throw(_("Ye return confirm ke liye pending nahi."))
+	m = re.search(r"refund:(\w+)", ret.remarks or "")
+	si = frappe.get_doc("Sales Invoice", ret.return_against)
+	out = _finish_return(ret, si, m.group(1) if m else "bill")
+	_notify_user(ret.owner, _("Owner ne return confirm kar diya: {0}").format(ret.name), "Sales Invoice", ret.name)
+	return out
+
+
+@frappe.whitelist()
+def reject_return(credit_note, reason=None):
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Sirf owner reject kar sakta hai."), frappe.PermissionError)
+	ret = frappe.get_doc("Sales Invoice", credit_note)
+	if ret.docstatus != 0 or not ret.is_return or not (ret.remarks or "").startswith(SCAN_TAG):
+		frappe.throw(_("Ye return pending nahi."))
+	creator, against = ret.owner, ret.return_against
+	frappe.delete_doc("Sales Invoice", ret.name, ignore_permissions=True)
+	_notify_user(creator, _("Owner ne return reject kiya ({0}){1}").format(against, (" - " + reason) if reason else ""),
+		"Sales Invoice", against)
+	return {"ok": True}
 
 
 def _wa_number(customer):
@@ -1010,6 +1065,20 @@ def _save_picture(image, image_name, doctype, name):
 	return f.file_url
 
 
+def _batch_cost(batch):
+	"""Purchase cost per stock unit (SQFT) of a bundle, from its incoming stock entries."""
+	if not batch:
+		return 0
+	r = frappe.db.sql(
+		"""select sum(sbe.qty * sbe.incoming_rate) / sum(sbe.qty)
+		from `tabSerial and Batch Entry` sbe
+		join `tabSerial and Batch Bundle` sbb on sbb.name = sbe.parent and sbb.docstatus = 1 and sbb.is_cancelled = 0
+		where sbe.batch_no = %s and sbe.qty > 0 and sbe.incoming_rate > 0 and sbb.type_of_transaction = 'Inward'
+			and sbb.voucher_type in ('Purchase Receipt', 'Purchase Invoice', 'Stock Reconciliation', 'Stock Entry')""",
+		(batch,))
+	return flt(r[0][0], 4) if r and r[0][0] else 0
+
+
 @frappe.whitelist()
 def submit_bill(invoice, rates):
 	"""Set the rates of a draft veneer bill (from Veneer Scan) and submit it."""
@@ -1030,6 +1099,17 @@ def submit_bill(invoice, rates):
 			r.discount_amount = 0
 		if flt(r.rate) <= 0:
 			frappe.throw(_("Har line ka rate likhein ({0}).").format(r.item_code))
+	if not _is_owner():
+		low = []
+		for r in si.items:
+			cost = flt(_batch_cost(r.batch_no) * (flt(r.conversion_factor) or 1), 2)
+			if cost and flt(r.rate) < cost - 0.005:
+				b = frappe.db.get_value("Batch", r.batch_no, "custom_bundle_no") or r.batch_no
+				low.append(_("#{0} {1}: rate Rs {2} likha, kharid Rs {3} / {4}").format(
+					b, _wood(r.item_name or r.item_code), frappe.format(flt(r.rate)), frappe.format(cost), r.uom))
+		if low:
+			frappe.throw(_("Rate kharid se kam hai:") + "<br>" + "<br>".join(low) + "<br>" + _("Ye bill owner hi submit kar sakta hai."),
+				title=_("Rate kam hai"))
 	si.set_posting_time = 1
 	si.flags.ignore_permissions = True
 	si.save()
@@ -1108,12 +1188,41 @@ def pending_payments():
 		where += " and p.owner = %s"
 		args.append(frappe.session.user)
 	rows = [_pe_dict(r) for r in _pe_rows(where, args)]
+	returns = []
+	rf = {"is_return": 1, "docstatus": 0, "remarks": ["like", SCAN_TAG + "%"]}
+	if not owner:
+		rf["owner"] = frappe.session.user
+	for d in frappe.get_all("Sales Invoice", filters=rf, order_by="creation desc",
+			fields=["name", "return_against", "customer_name", "grand_total", "rounded_total", "owner", "posting_date", "remarks"]):
+		m = re.search(r"refund:(\w+)", d.remarks or "")
+		lines = []
+		for it in frappe.get_all("Sales Invoice Item", filters={"parent": d.name, "parenttype": "Sales Invoice"},
+				fields=["item_name", "item_code", "batch_no", "custom_pieces", "stock_qty"], order_by="idx asc"):
+			b = frappe.db.get_value("Batch", it.batch_no, "custom_bundle_no") if it.batch_no else None
+			lines.append("{0}{1} {2} pcs".format(("#" + b + " ") if b else "", _wood(it.item_name or it.item_code), frappe.format(_row_pieces(it))))
+		returns.append({"name": d.name, "against": d.return_against, "party": d.customer_name, "by": _user_label(d.owner),
+			"date": str(d.posting_date), "amount": abs(flt(d.rounded_total or d.grand_total)),
+			"refund": m.group(1) if m else "bill", "lines": lines})
+	old = []
+	if owner:
+		cutoff = frappe.utils.add_days(nowdate(), -3)
+		for d in frappe.db.sql("""select s.name, s.customer_name as party, date(s.creation) as d, sum(i.stock_qty) as sqft,
+				sum(ifnull(i.custom_pieces, 0)) as pcs
+			from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
+			where s.docstatus = 0 and s.is_return = 0 and s.update_stock = 1 and ifnull(i.batch_no, '') != ''
+				and date(s.creation) <= %s group by s.name order by s.creation""", (cutoff,), as_dict=True):
+			old.append({"doctype": "Sales Invoice", "name": d.name, "party": d.party, "date": str(d.d), "pieces": flt(d.pcs, 1), "sqft": flt(d.sqft, 2)})
+		for d in frappe.db.sql("""select w.name, w.project as party, date(w.creation) as d, sum(b.sqft) as sqft, sum(b.pieces) as pcs
+			from `tabWork Order` w join `tabWork Order Bundle` b on b.parent = w.name and b.parenttype = 'Work Order'
+			where (w.docstatus = 0 or (w.docstatus = 1 and w.status = 'Not Started')) and date(w.creation) <= %s
+			group by w.name order by w.creation""", (cutoff,), as_dict=True):
+			old.append({"doctype": "Work Order", "name": d.name, "party": d.party, "date": str(d.d), "pieces": flt(d.pcs, 1), "sqft": flt(d.sqft, 2)})
 	people = {}
 	for d in rows:
 		if d["mode"] == "cash":  # cash taken minus cash given back on returns = what he owes the owner
 			sign = 1 if d["type"] == "Receive" else -1
 			people[d["by"]] = flt(people.get(d["by"], 0) + sign * d["amount"], 2)
-	return {"owner": owner, "rows": rows, "cash_by_person": people}
+	return {"owner": owner, "rows": rows, "cash_by_person": people, "returns": returns, "old_drafts": old}
 
 
 @frappe.whitelist()

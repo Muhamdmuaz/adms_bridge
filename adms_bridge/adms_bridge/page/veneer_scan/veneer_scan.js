@@ -472,6 +472,7 @@ class VeneerScan {
 					${h.items.map((x) => `<div class="vs-hline">${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}
 						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
 					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
+					${(h.return_pending || []).length ? `<div class="vs-warn-txt"><small>↩️ ${__("Return owner confirm ka intezar")}: ${h.return_pending.map((n) => this.esc(n)).join(", ")}</small></div>` : ""}
 					<div class="vs-muted"><small>${__("Sale")}: ${this.esc(h.sold_by)}</small></div>
 					${(h.payments || []).map((x) => `<div class="vs-hline">${x.mode === "cash" ? "💵" : "🏦"}
 						${x.type === "Pay" ? __("Wapis diye") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}
@@ -501,36 +502,74 @@ class VeneerScan {
 	load_pending() {
 		frappe.call({ method: VS_API + "pending_payments" }).then((r) => {
 			const m = r.message || {};
-			const rows = m.rows || [];
-			if (!rows.length) return;
+			const rows = m.rows || [], rets = m.returns || [], old = m.old_drafts || [];
+			if (!rows.length && !rets.length && !old.length) return;
 			const people = Object.entries(m.cash_by_person || {});
-			const head = m.owner
-				? `<b>${__("Confirm ka intezar")}</b>${people.length ? `<div class="vs-muted">${people.map(([who, amt]) => `${this.esc(who)}: ${__("cash sale")} <b>${format_currency(amt)}</b>`).join(" &middot; ")}</div>` : ""}`
-				: `<b>${__("Aap ki payments (owner ne abhi confirm nahi ki)")}</b>${people.length ? `<div class="vs-muted">${__("Owner ko dena hai")}: <b>${format_currency(people[0][1])}</b></div>` : ""}`;
-			this.$root.find(".vs-cash").html(`<div class="vs-card vs-pend">${head}
-				${rows.map((x, i) => `<div class="vs-prow">
-					<div>${x.mode === "cash" ? "💵" : "🏦"} <b>${x.type === "Pay" ? __("Cash wapis (return)") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}</b>
-						${x.discount ? ` + ${__("Discount")} ${format_currency(x.discount)}` : ""}</div>
-					<div class="vs-muted"><small>${this.esc(x.party || "")} &middot; ${this.esc(x.invoice || "")} &middot; ${this.esc(x.by)} &middot; ${frappe.datetime.str_to_user(x.date)}
-						${x.reference ? ` &middot; Ref <b>${this.esc(x.reference)}</b>` : ""}</small></div>
-					${(x.files || []).map((f) => `<a href="${encodeURI(f)}" target="_blank">📎 ${__("Picture")}</a>`).join(" ")}
-					${m.owner ? `<div class="vs-btns" style="margin-top:4px">
-						<button class="btn btn-xs btn-success vs-pok" data-i="${i}">✓ ${x.mode === "cash" ? (x.type === "Pay" ? __("Theek hai") : __("Cash mil gaya")) : __("Bank mein aa gaye")}</button>
-						<button class="btn btn-xs btn-default vs-pno" data-i="${i}">✗ ${__("Reject")}</button></div>` : ""}
-				</div>`).join("")}</div>`);
+			const refund_txt = { cash: __("cash wapis diye"), credit: __("khate mein credit"), bill: __("bill se kam") };
+			let html = "";
+			if (rows.length || rets.length) {
+				const head = m.owner
+					? `<b>${__("Confirm ka intezar")}</b>${people.length ? `<div class="vs-muted">${people.map(([who, amt]) => `${this.esc(who)}: ${__("cash")} <b>${format_currency(amt)}</b>`).join(" &middot; ")}</div>` : ""}`
+					: `<b>${__("Owner ke confirm ka intezar")}</b>${people.length ? `<div class="vs-muted">${__("Owner ko dena hai")}: <b>${format_currency(people[0][1])}</b></div>` : ""}`;
+				html += `<div class="vs-card vs-pend">${head}
+					${rets.map((x, i) => `<div class="vs-prow">
+						<div>↩️ <b>${__("Return")} ${format_currency(x.amount)}</b> &middot; ${this.esc(refund_txt[x.refund] || "")}</div>
+						<div class="vs-muted"><small>${this.esc(x.party || "")} &middot; ${this.esc(x.against || "")} &middot; ${this.esc(x.by)} &middot; ${frappe.datetime.str_to_user(x.date)}</small></div>
+						<div class="vs-muted"><small>${x.lines.map((l) => this.esc(l)).join("<br>")}</small></div>
+						${m.owner ? `<div class="vs-btns" style="margin-top:4px">
+							<button class="btn btn-xs btn-success vs-rok2" data-i="${i}">✓ ${__("Maal wapis aa gaya")}</button>
+							<button class="btn btn-xs btn-default vs-rno" data-i="${i}">✗ ${__("Reject")}</button></div>` : ""}
+					</div>`).join("")}
+					${rows.map((x, i) => `<div class="vs-prow">
+						<div>${x.mode === "cash" ? "💵" : "🏦"} <b>${x.type === "Pay" ? __("Cash wapis (return)") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}</b>
+							${x.discount ? ` + ${__("Discount")} ${format_currency(x.discount)}` : ""}</div>
+						<div class="vs-muted"><small>${this.esc(x.party || "")} &middot; ${this.esc(x.invoice || "")} &middot; ${this.esc(x.by)} &middot; ${frappe.datetime.str_to_user(x.date)}
+							${x.reference ? ` &middot; Ref <b>${this.esc(x.reference)}</b>` : ""}</small></div>
+						${(x.files || []).map((f) => `<a href="${encodeURI(f)}" target="_blank">📎 ${__("Picture")}</a>`).join(" ")}
+						${m.owner ? `<div class="vs-btns" style="margin-top:4px">
+							<button class="btn btn-xs btn-success vs-pok" data-i="${i}">✓ ${x.mode === "cash" ? (x.type === "Pay" ? __("Hisaab mein minus") : __("Cash mil gaya")) : __("Bank mein aa gaye")}</button>
+							<button class="btn btn-xs btn-default vs-pno" data-i="${i}">✗ ${__("Reject")}</button></div>` : ""}
+					</div>`).join("")}</div>`;
+			}
+			if (old.length) {
+				html += `<div class="vs-card vs-pend"><b>${__("Purane draft (3+ din) - pieces roke hue")}</b>
+					${old.map((x) => `<div class="vs-prow"><a href="/app/${frappe.router.slug(x.doctype)}/${encodeURIComponent(x.name)}">${this.esc(x.name)}</a>
+						<span class="vs-muted"><small>&middot; ${this.esc(x.party || "")} &middot; ${frappe.datetime.str_to_user(x.date)}
+						&middot; ${x.pieces ? `${this.num(x.pieces)} pcs` : `${this.num(x.sqft)} sqft`}</small></span></div>`).join("")}
+					<div class="vs-muted"><small>${__("Bill submit karein ya delete karein, tab pieces dobara mil jayenge.")}</small></div></div>`;
+			}
+			this.$root.find(".vs-cash").html(html);
 			this.$root.find(".vs-pok").on("click", (e) => {
 				const x = rows[cint($(e.currentTarget).attr("data-i"))];
-				frappe.confirm(__("{0} {1} confirm karein?", [x.mode === "cash" ? __("Cash") : __("Online"), format_currency(x.amount)]), () =>
+				frappe.confirm(__("{0} {1} confirm karein?", [x.type === "Pay" ? __("Cash wapis") : (x.mode === "cash" ? __("Cash") : __("Online")), format_currency(x.amount)]), () =>
 					frappe.call({ method: VS_API + "confirm_payment", args: { payment: x.name }, freeze: true }).then((rr) => {
-						if (rr.message) { frappe.show_alert({ message: __("Payment confirm ho gayi"), indicator: "green" }, 4); this.render(); }
+						if (rr.message) { frappe.show_alert({ message: __("Confirm ho gaya"), indicator: "green" }, 4); this.render(); }
 					}));
 			});
 			this.$root.find(".vs-pno").on("click", (e) => {
 				const x = rows[cint($(e.currentTarget).attr("data-i"))];
 				frappe.prompt({ fieldtype: "Data", fieldname: "reason", label: __("Wajah (optional)") }, (v) =>
 					frappe.call({ method: VS_API + "reject_payment", args: { payment: x.name, reason: v.reason || "" }, freeze: true }).then((rr) => {
-						if (rr.message) { frappe.show_alert({ message: __("Payment reject kar di"), indicator: "orange" }, 4); this.render(); }
+						if (rr.message) { frappe.show_alert({ message: __("Reject kar diya"), indicator: "orange" }, 4); this.render(); }
 					}), __("Reject karein"), __("Reject"));
+			});
+			this.$root.find(".vs-rok2").on("click", (e) => {
+				const x = rets[cint($(e.currentTarget).attr("data-i"))];
+				frappe.confirm(__("Pieces check kar liye? Return {0} confirm karein?", [format_currency(x.amount)]), () =>
+					frappe.call({ method: VS_API + "confirm_return", args: { credit_note: x.name }, freeze: true }).then((rr) => {
+						if (!rr.message) return;
+						frappe.show_alert({ message: rr.message.cash_pending
+							? __("Return confirm. Cash wapis wali entry list mein hai: cash lete waqt us par bhi tick karein.")
+							: __("Return confirm ho gaya, pieces bundle mein wapis."), indicator: "green" }, 7);
+						this.render();
+					}));
+			});
+			this.$root.find(".vs-rno").on("click", (e) => {
+				const x = rets[cint($(e.currentTarget).attr("data-i"))];
+				frappe.prompt({ fieldtype: "Data", fieldname: "reason", label: __("Wajah (optional)") }, (v) =>
+					frappe.call({ method: VS_API + "reject_return", args: { credit_note: x.name, reason: v.reason || "" }, freeze: true }).then((rr) => {
+						if (rr.message) { frappe.show_alert({ message: __("Return reject kar diya"), indicator: "orange" }, 4); this.render(); }
+					}), __("Return reject karein"), __("Reject"));
 			});
 		});
 	}
@@ -543,7 +582,7 @@ class VeneerScan {
 			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div><div>${this.esc(h.name)} &middot; Draft</div></div>
 			${h.items.map((x) => `<div class="vs-card">
 				<div>${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}</div>
-				<div class="vs-muted">${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}</div>
+				<div class="vs-muted">${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cost ? ` &middot; ${__("Kharid")}: <b class="vs-cost" data-r="${this.esc(x.row)}" data-c="${x.cost}">${format_currency(x.cost)}</b> / ${this.esc(x.uom)}` : ""}</div>
 				<div class="vs-wrow"><span>${__("Rate")} / ${this.esc(x.uom)}:</span>
 					<input class="form-control vs-rate" data-r="${this.esc(x.row)}" inputmode="decimal" value="${flt(x.rate) || ""}" style="width:100px">
 					<span class="vs-amt" data-r="${this.esc(x.row)}">${format_currency(flt(x.qty) * flt(x.rate))}</span></div></div>`).join("")}
@@ -554,6 +593,7 @@ class VeneerScan {
 			const row = $(e.currentTarget).attr("data-r");
 			const x = h.items.find((y) => y.row === row);
 			this.$root.find(`.vs-amt[data-r="${row}"]`).text(format_currency(flt(x.qty) * flt($(e.currentTarget).val())));
+			if (x.cost) this.$root.find(`.vs-cost[data-r="${row}"]`).css("color", flt($(e.currentTarget).val()) < x.cost ? "var(--red-600)" : "");
 			this.$root.find(".vs-btot").text(format_currency(total()));
 		});
 		this.$root.find(".vs-sub-go").on("click", () => {
@@ -561,7 +601,9 @@ class VeneerScan {
 			let bad = false;
 			this.$root.find(".vs-rate").each((_, el) => { const v = flt($(el).val()); if (v <= 0) bad = true; rates[$(el).attr("data-r")] = v; });
 			if (bad) { frappe.msgprint(__("Har line ka rate likhein.")); return; }
-			frappe.confirm(__("Bill {0} submit hoga: {1}. Pakka?", [h.name, format_currency(total())]), () =>
+			const low = h.items.filter((x) => x.cost && flt(rates[x.row]) < x.cost).length;
+			frappe.confirm(__("Bill {0} submit hoga: {1}. Pakka?", [h.name, format_currency(total())])
+				+ (low ? `<br><b style="color:var(--red-600)">${__("{0} line(s) ka rate kharid se kam hai.", [low])}</b>` : ""), () =>
 				frappe.call({ method: VS_API + "submit_bill", args: { invoice: h.name, rates: JSON.stringify(rates) }, freeze: true }).then((r) => {
 					if (!r.message) return;
 					frappe.show_alert({ message: __("Bill submit ho gaya"), indicator: "green" }, 5);
@@ -727,6 +769,13 @@ class VeneerScan {
 					d.$wrapper.find(".vs-cash").on("click", () => { d.hide(); send("cash"); });
 					d.$wrapper.find(".vs-credit").on("click", () => { d.hide(); send("credit"); });
 					d.show();
+					return;
+				}
+				if (m.pending) {
+					frappe.msgprint({ title: __("Return owner ko bhej diya"), indicator: "orange",
+						message: `${this.esc(m.name)} &middot; ${format_currency(m.amount)}<br>${__("Owner pieces check karke confirm karenge, tab pieces bundle mein wapis aayenge.")}${m.mode === "cash" ? "<br>" + __("Jo cash wapis diya, wo aap ke cash hisaab se minus hoga.") : ""}` });
+					this.view = "history";
+					this.render();
 					return;
 				}
 				const how = { bill: __("Bill ki raqam kam ho gayi."), credit: __("Customer ke khate mein credit rakh diya."),
