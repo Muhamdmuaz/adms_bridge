@@ -645,6 +645,22 @@ def _row_pieces(row):
 	return flt(abs(flt(row.get("stock_qty"))) / psq, 1) if psq else 0
 
 
+def _is_project_sale(si):
+	if si.get("project"):
+		return True
+	for r in si.items:
+		if r.get("project"):
+			return True
+		if r.get("sales_order") and frappe.db.get_value("Sales Order", r.sales_order, "project"):
+			return True
+	return False
+
+
+def _is_cut_row(row):
+	"""Strips sold per running foot (clapper cut) are cut pieces: they never come back."""
+	return (row.get("uom") or "") != (row.get("stock_uom") or row.get("uom") or "") or (row.get("uom") or "").upper() == "RFT"
+
+
 def _returned(invoice):
 	"""{original row name: (pieces returned, stock qty returned)} from submitted returns of `invoice`."""
 	out = {}
@@ -679,6 +695,7 @@ def sale_history(txt=None):
 	for (name,) in names:
 		si = frappe.get_doc("Sales Invoice", name)
 		back = _returned(name)
+		project_sale = _is_project_sale(si)
 		items = []
 		for r in si.items:
 			b = frappe.db.get_value("Batch", r.batch_no, ["custom_bundle_no", "custom_piece_sqft"], as_dict=True) if r.batch_no else None
@@ -695,7 +712,8 @@ def sale_history(txt=None):
 				"uom": r.uom,
 				"rate": flt(r.rate),
 				"amount": flt(r.amount),
-				"can_return": bool(r.batch_no) and si.docstatus == 1,
+				"can_return": bool(r.batch_no) and si.docstatus == 1 and not project_sale and not _is_cut_row(r),
+				"cut": _is_cut_row(r),
 			})
 		out.append({
 			"name": si.name,
@@ -706,6 +724,7 @@ def sale_history(txt=None):
 			"status": si.status,
 			"total": flt(si.rounded_total or si.grand_total),
 			"outstanding": flt(si.outstanding_amount),
+			"project_sale": project_sale,
 			"items": items,
 		})
 	return out
@@ -753,6 +772,8 @@ def make_return(invoice, lines, refund=None):
 	si = frappe.get_doc("Sales Invoice", invoice)
 	if si.docstatus != 1 or si.is_return:
 		frappe.throw(_("Sirf submit hue bill ka return ho sakta hai. Draft bill ho to usi ko theek kar dein."))
+	if _is_project_sale(si):
+		frappe.throw(_("Project ka maal return nahi hota. Return sirf veneer sale ka hota hai."))
 	back = _returned(si.name)
 	orig = {r.name: r for r in si.items}
 
@@ -766,6 +787,8 @@ def make_return(invoice, lines, refund=None):
 		if not pcs:
 			continue
 		o = orig[r.sales_invoice_item]
+		if _is_cut_row(o) or not o.batch_no:
+			frappe.throw(_("{0}: kata hua veneer (strips / cut pieces) return nahi hota.").format(o.batch_no or o.item_code))
 		sold_pcs, sold_qty = _row_pieces(o), abs(flt(o.stock_qty))
 		done_pcs, done_qty = back.get(o.name, (0, 0))
 		left_pcs, left_qty = flt(sold_pcs - done_pcs, 1), flt(sold_qty - done_qty, 3)

@@ -432,7 +432,8 @@ class VeneerScan {
 					<div class="vs-card-head"><b>${this.esc(h.customer_name)}</b> <span class="vs-muted">${this.esc(h.customer)}</span></div>
 					<div class="vs-muted">${this.esc(h.name)} &middot; ${frappe.datetime.str_to_user(h.date)} &middot; <b>${format_currency(h.total)}</b> ${badge}</div>
 					${h.items.map((x) => `<div class="vs-hline">${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}
-						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
+						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
+					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
 					<div class="vs-btns" style="margin-top:8px">
 						<button class="btn btn-success btn-sm vs-wa" data-i="${i}">WhatsApp</button>
 						<button class="btn btn-default btn-sm vs-pdf" data-i="${i}">PDF Share</button>
@@ -492,12 +493,16 @@ class VeneerScan {
 					<input class="form-control vs-rp" data-r="${this.esc(x.row)}" inputmode="decimal" placeholder="0" style="width:80px">
 					<span class="vs-muted">${__("max")} ${this.num(x.pieces - x.returned)}</span></div>
 			</div>`).join("")}
+			<div class="vs-warn" style="margin-top:10px">${__("Rules: sirf veneer sale ka maal wapis hota hai (project ka nahi), aur sirf poore, bina kate pieces. Strips / cut pieces wapis nahi hote.")}</div>
+			<label class="vs-dl" style="margin-top:8px"><input type="checkbox" class="vs-rok">
+				<span>${__("Maine check kar liya: pieces poore hain, kate hue nahi, aur kharab nahi.")}</span></label>
 			<button class="btn vs-big vs-blue vs-rgo">${__("Confirm: Return")}<small>${__("Pieces usi bundle mein wapis jayenge")}</small></button>`);
 		this.$root.find(".vs-back").on("click", () => { this.view = "history"; this.render(); });
 		this.$root.find(".vs-rgo").on("click", () => {
 			const lines = [];
 			this.$root.find(".vs-rp").each((_, el) => { const v = flt($(el).val()); if (v > 0) lines.push({ row: $(el).attr("data-r"), pieces: v }); });
 			if (!lines.length) { frappe.msgprint(__("Kitne pieces wapis aaye, likhein.")); return; }
+			if (!this.$root.find(".vs-rok").is(":checked")) { frappe.msgprint(__("Pehle check karke tick lagayein ke pieces poore aur bina kate hain.")); return; }
 			const send = (refund) => frappe.call({ method: VS_API + "make_return",
 				args: { invoice: h.name, lines: JSON.stringify(lines), refund: refund || "" }, freeze: true }).then((r) => {
 				const m = r.message;
