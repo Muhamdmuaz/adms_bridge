@@ -758,7 +758,9 @@ class VeneerScan {
 						fields: [{ fieldtype: "HTML", fieldname: "h" }],
 					});
 					d.fields_dict.h.$wrapper.html(`<p>${__("Return ki raqam")}: <b>${format_currency(m.amount)}</b><br>
-						${__("Is bill par baqi")}: <b>${format_currency(m.outstanding)}</b> &mdash; ${__("customer paise de chuka hai.")}</p>
+						${__("Is bill par baqi")}: <b>${format_currency(m.outstanding)}</b><br>
+						${__("Customer ke paise jo wapis bante hain")}: <b>${format_currency(m.refund)}</b>
+						<br><small class="vs-muted">${__("(bill ka baqi aur diya hua discount pehle kaat liya gaya)")}</small></p>
 						<button class="btn btn-primary vs-cash" style="width:100%;margin-bottom:8px">${__("Cash wapis dein")}</button>
 						<button class="btn btn-default vs-credit" style="width:100%">${__("Khate mein credit rakhein (agli khareedari mein katega)")}</button>`);
 					d.$wrapper.find(".vs-cash").on("click", () => { d.hide(); send("cash"); });
@@ -774,7 +776,7 @@ class VeneerScan {
 					return;
 				}
 				const how = { bill: __("Bill ki raqam kam ho gayi."), credit: __("Customer ke khate mein credit rakh diya."),
-					cash: m.payment ? __("Cash wapis ki entry ho gayi ({0}).", [m.payment]) : __("Cash wapis ki entry Muaz Sahab karenge.") }[m.mode] || "";
+					cash: m.payment ? __("Cash wapis: {0} ({1}).", [format_currency(m.refund), m.payment]) : __("Cash wapis ki entry Muaz Sahab karenge.") }[m.mode] || "";
 				frappe.msgprint({ title: __("Return ho gaya"), indicator: "green",
 					message: `${__("Credit Note")}: <a href="/app/sales-invoice/${encodeURIComponent(m.name)}">${this.esc(m.name)}</a> &middot; ${format_currency(m.amount)}<br>${how}<br>${__("Pieces bundle mein wapis aa gaye.")}` });
 				this.view = "history";

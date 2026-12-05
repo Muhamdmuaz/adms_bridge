@@ -850,10 +850,10 @@ def make_return(invoice, lines, refund=None):
 	ret.set("payment_schedule", [])
 	amount = flt(amount, 2)
 
-	self_outstanding = flt(si.outstanding_amount) < amount - 0.99
-	if self_outstanding and refund not in ("cash", "credit"):
-		return {"ask": True, "amount": amount, "outstanding": flt(si.outstanding_amount)}
-	mode = refund if self_outstanding else "bill"
+	extra = flt(amount - max(flt(si.outstanding_amount), 0) - _bill_discount(si.name), 2)
+	if extra > 0.99 and refund not in ("cash", "credit"):
+		return {"ask": True, "amount": amount, "outstanding": flt(si.outstanding_amount), "refund": extra}
+	mode = refund if extra > 0.99 else "bill"
 	ret.posting_date = nowdate()
 	ret.set_posting_time = 1
 	ret.remarks = "{0} Return against {1} - refund:{2} - by {3}".format(SCAN_TAG, si.name, mode, _user_label(frappe.session.user))
@@ -871,35 +871,78 @@ def make_return(invoice, lines, refund=None):
 	return _finish_return(ret, si, mode)
 
 
+def _bill_discount(invoice):
+	"""Discount given on a bill (in its payments, or as a discount entry) and not yet taken back by a return."""
+	given = flt(frappe.db.sql(
+		"""select sum(d.amount) from `tabPayment Entry Deduction` d join `tabPayment Entry` p on p.name = d.parent
+		where p.docstatus = 1 and d.account = %s and exists (select 1 from `tabPayment Entry Reference` r
+			where r.parent = p.name and r.reference_doctype = 'Sales Invoice' and r.reference_name = %s)""",
+		(DISCOUNT_ACCOUNT, invoice))[0][0])
+	given += flt(frappe.db.sql(
+		"""select sum(a.credit_in_account_currency) from `tabJournal Entry Account` a join `tabJournal Entry` j on j.name = a.parent
+		where j.docstatus = 1 and j.user_remark like %s and a.reference_type = 'Sales Invoice' and a.reference_name = %s""",
+		(SCAN_TAG + " Discount%", invoice))[0][0])
+	back = flt(frappe.db.sql(
+		"""select sum(a.credit_in_account_currency) from `tabJournal Entry Account` a join `tabJournal Entry` j on j.name = a.parent
+		where j.docstatus = 1 and a.account = %s and j.user_remark like %s""",
+		(DISCOUNT_ACCOUNT, "{0} Return adjust%(bill {1})%".format(SCAN_TAG, invoice)))[0][0])
+	return max(flt(given - back, 2), 0)
+
+
 def _finish_return(ret, si, mode):
-	"""Submit the credit note; a cash refund is booked from Cash. If staff gave the cash, the refund waits as their
-	pending entry so it comes off the cash they hand over to the owner."""
+	"""Submit the credit note and settle it. If its value is more than what is still due on the bill, the credit
+	note stands on its own and is settled in this order: (1) against what is still due on the bill, (2) by taking
+	back the discount given on the bill, (3) what is left is the customer's money: paid back in cash, or kept as
+	credit in his account. A cash refund by staff waits as their pending entry, so it comes off the cash they
+	hand over to the owner."""
+	due = max(flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount")), 0)
 	amount = abs(flt(ret.rounded_total or ret.grand_total))
-	self_outstanding = flt(si.outstanding_amount) < amount - 0.99
-	if not self_outstanding:
-		mode = "bill"
-	elif mode not in ("cash", "credit"):
-		mode = "credit"
+	own = amount > due + 0.99
 	if ret.meta.has_field("update_outstanding_for_self"):
-		ret.update_outstanding_for_self = 1 if self_outstanding else 0
+		ret.update_outstanding_for_self = 1 if own else 0
 	ret.set_posting_time = 1
 	ret.flags.ignore_permissions = True
 	ret.save()
 	ret.submit()
-	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": amount, "mode": mode}
-	if mode == "cash":
-		ret.reload()
-		back_amt = abs(flt(ret.outstanding_amount))
-		cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": amount, "mode": "bill"}
+	if not own:
+		return out
+	ret.reload()
+	left = abs(flt(ret.outstanding_amount))
+	to_bill = flt(min(due, left), 2)
+	to_disc = flt(min(_bill_discount(si.name), left - to_bill), 2)
+	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else frappe.get_cached_value("Company", si.company, "cost_center")
+	if to_bill + to_disc > 0.005:
+		rows = [{"account": si.debit_to, "party_type": "Customer", "party": si.customer, "cost_center": cc,
+			"debit_in_account_currency": flt(to_bill + to_disc, 2), "reference_type": "Sales Invoice", "reference_name": ret.name}]
+		if to_bill:
+			rows.append({"account": si.debit_to, "party_type": "Customer", "party": si.customer, "cost_center": cc,
+				"credit_in_account_currency": to_bill, "reference_type": "Sales Invoice", "reference_name": si.name})
+		if to_disc:
+			rows.append({"account": DISCOUNT_ACCOUNT, "cost_center": cc, "credit_in_account_currency": to_disc})
+		je = frappe.get_doc({"doctype": "Journal Entry", "voucher_type": "Journal Entry", "company": si.company,
+			"posting_date": nowdate(), "accounts": rows,
+			"user_remark": "{0} Return adjust {1} (bill {2}): baqi bill Rs {3}, discount wapis Rs {4}".format(
+				SCAN_TAG, ret.name, si.name, to_bill, to_disc)})
+		je.flags.ignore_permissions = True
+		je.insert()
+		je.submit()
+		out["adjust"] = je.name
+	extra = flt(left - to_bill - to_disc, 2)
+	out["refund"] = extra
+	if extra <= 0.005:
+		return out
+	out["mode"] = mode if mode in ("cash", "credit") else "credit"
+	if out["mode"] == "cash":
 		by_staff = ret.owner != frappe.session.user
 		pe = frappe.get_doc({
 			"doctype": "Payment Entry", "payment_type": "Pay", "company": si.company, "posting_date": nowdate(),
 			"mode_of_payment": "Cash", "party_type": "Customer", "party": si.customer, "owner": ret.owner,
-			"paid_from": MAIN_CASH, "paid_to": si.debit_to, "paid_amount": back_amt, "received_amount": back_amt,
+			"paid_from": MAIN_CASH, "paid_to": si.debit_to, "paid_amount": extra, "received_amount": extra,
 			"reference_no": ret.name, "reference_date": nowdate(), "cost_center": cc, "custom_remarks": 1,
 			"remarks": "{0} Cash wapis - veneer return {1} (bill {2}) by {3}".format(SCAN_TAG, ret.name, si.name,
 				_user_label(ret.owner)),
-			"references": [{"reference_doctype": "Sales Invoice", "reference_name": ret.name, "allocated_amount": -back_amt}],
+			"references": [{"reference_doctype": "Sales Invoice", "reference_name": ret.name, "allocated_amount": -extra}],
 		})
 		pe.flags.ignore_permissions = True
 		pe.insert()
@@ -1043,7 +1086,7 @@ def _je_rows(where, args):
 		join `tabJournal Entry Account` a on a.parent = j.name and a.reference_type = 'Sales Invoice' and a.party_type = 'Customer'
 		left join `tabCustomer` c on c.name = a.party
 		where j.user_remark like %s and {where} order by j.creation desc""",
-		[SCAN_TAG + "%"] + list(args), as_dict=True)
+		[SCAN_TAG + " Discount%"] + list(args), as_dict=True)
 
 
 def _je_dict(r):
