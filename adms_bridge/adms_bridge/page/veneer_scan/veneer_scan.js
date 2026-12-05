@@ -448,7 +448,7 @@ class VeneerScan {
 			<input type="search" class="form-control vs-search" placeholder="${__("Customer, phone, bill no. ya bundle ID")}">
 			<div class="vs-list"><div class="vs-muted">${__("Load ho raha hai...")}</div></div>`);
 		this.$root.find(".vs-back").on("click", () => { this.view = "home"; this.render(); });
-		this.load_cash();
+		this.load_pending();
 		const $s = this.$root.find(".vs-search");
 		let t = null;
 		$s.on("input", () => { clearTimeout(t); t = setTimeout(() => this.load_history($s.val()), 300); });
@@ -473,13 +473,15 @@ class VeneerScan {
 						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
 					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
 					<div class="vs-muted"><small>${__("Sale")}: ${this.esc(h.sold_by)}</small></div>
-					${(h.payments || []).filter((x) => !x.hidden).map((x) => `<div class="vs-hline">${x.mode === "cash"
-						? `💵 ${__("Cash")} ${format_currency(x.amount)}${x.holder ? ` &middot; <b>${this.esc(x.holder)} ${__("ke paas")}</b>` : ""}`
-						: `🏦 ${__("Online")} ${format_currency(x.amount)} &middot; Ref ${this.esc(x.reference || "-")} &middot; ${this.esc(x.by)}`}
-						${x.discount ? ` &middot; ${__("Discount")} ${format_currency(x.discount)}` : ""}</div>`).join("")}
+					${(h.payments || []).map((x) => `<div class="vs-hline">${x.mode === "cash" ? "💵" : "🏦"}
+						${x.type === "Pay" ? __("Wapis diye") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}
+						${x.mode === "online" && x.reference ? ` &middot; Ref ${this.esc(x.reference)}` : ""}
+						${x.discount ? ` &middot; ${__("Discount")} ${format_currency(x.discount)}` : ""}
+						&middot; ${this.esc(x.by)}
+						${x.pending ? ` &middot; <span class="vs-warn-txt">${__("owner confirm ka intezar")}</span>` : ""}</div>`).join("")}
 					<div class="vs-btns" style="margin-top:8px">
-						<button class="btn btn-success btn-sm vs-wa" data-i="${i}">WhatsApp</button>
-						<button class="btn btn-default btn-sm vs-pdf" data-i="${i}">PDF Share</button>
+						<button class="btn btn-success btn-sm vs-pdf" data-i="${i}">WhatsApp PDF</button>
+						<button class="btn btn-default btn-sm vs-wa" data-i="${i}">${__("Link bhejein")}</button>
 						<button class="btn btn-default btn-sm vs-print" data-i="${i}">Print</button>
 						${h.docstatus === 0 ? `<button class="btn btn-primary btn-sm vs-bill" data-i="${i}">${__("Rate & Submit")}</button>` : ""}
 						${h.docstatus === 1 && h.outstanding > 0.99 ? `<button class="btn btn-primary btn-sm vs-pay" data-i="${i}">${__("Payment")}</button>` : ""}
@@ -496,21 +498,39 @@ class VeneerScan {
 		});
 	}
 
-	load_cash() {
-		frappe.call({ method: VS_API + "cash_in_hand" }).then((r) => {
+	load_pending() {
+		frappe.call({ method: VS_API + "pending_payments" }).then((r) => {
 			const m = r.message || {};
-			const rows = (m.rows || []).filter((x) => Math.abs(flt(x.balance)) > 0.99 || !m.owner);
+			const rows = m.rows || [];
 			if (!rows.length) return;
-			this.$root.find(".vs-cash").html(`<div class="vs-card">${rows.map((x, i) => `<div class="vs-hline">💵 ${m.owner
-				? `<b>${this.esc(x.who)}</b> ${__("ke paas cash")}: <b>${format_currency(x.balance)}</b>
-					${x.balance > 0.99 ? ` <button class="btn btn-xs btn-default vs-handover" data-i="${i}">${__("Jama karwaya")}</button>` : ""}`
-				: `${__("Aap ke paas cash")}: <b>${format_currency(x.balance)}</b>`}</div>`).join("")}</div>`);
-			this.$root.find(".vs-handover").on("click", (e) => {
+			const people = Object.entries(m.cash_by_person || {});
+			const head = m.owner
+				? `<b>${__("Confirm ka intezar")}</b>${people.length ? `<div class="vs-muted">${people.map(([who, amt]) => `${this.esc(who)}: ${__("cash sale")} <b>${format_currency(amt)}</b>`).join(" &middot; ")}</div>` : ""}`
+				: `<b>${__("Aap ki payments (owner ne abhi confirm nahi ki)")}</b>${people.length ? `<div class="vs-muted">${__("Owner ko dena hai")}: <b>${format_currency(people[0][1])}</b></div>` : ""}`;
+			this.$root.find(".vs-cash").html(`<div class="vs-card vs-pend">${head}
+				${rows.map((x, i) => `<div class="vs-prow">
+					<div>${x.mode === "cash" ? "💵" : "🏦"} <b>${x.type === "Pay" ? __("Cash wapis (return)") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}</b>
+						${x.discount ? ` + ${__("Discount")} ${format_currency(x.discount)}` : ""}</div>
+					<div class="vs-muted"><small>${this.esc(x.party || "")} &middot; ${this.esc(x.invoice || "")} &middot; ${this.esc(x.by)} &middot; ${frappe.datetime.str_to_user(x.date)}
+						${x.reference ? ` &middot; Ref <b>${this.esc(x.reference)}</b>` : ""}</small></div>
+					${(x.files || []).map((f) => `<a href="${encodeURI(f)}" target="_blank">📎 ${__("Picture")}</a>`).join(" ")}
+					${m.owner ? `<div class="vs-btns" style="margin-top:4px">
+						<button class="btn btn-xs btn-success vs-pok" data-i="${i}">✓ ${x.mode === "cash" ? (x.type === "Pay" ? __("Theek hai") : __("Cash mil gaya")) : __("Bank mein aa gaye")}</button>
+						<button class="btn btn-xs btn-default vs-pno" data-i="${i}">✗ ${__("Reject")}</button></div>` : ""}
+				</div>`).join("")}</div>`);
+			this.$root.find(".vs-pok").on("click", (e) => {
 				const x = rows[cint($(e.currentTarget).attr("data-i"))];
-				frappe.prompt({ fieldtype: "Currency", fieldname: "amount", label: __("Kitna cash mila?"), default: x.balance, reqd: 1 },
-					(v) => frappe.call({ method: VS_API + "cash_handover", args: { account: x.account, amount: v.amount }, freeze: true })
-						.then((rr) => { if (rr.message) { frappe.show_alert({ message: __("Cash jama ho gaya ({0})", [rr.message.name]), indicator: "green" }, 5); this.render(); } }),
-					__("{0} se cash jama", [x.who]), __("Jama karein"));
+				frappe.confirm(__("{0} {1} confirm karein?", [x.mode === "cash" ? __("Cash") : __("Online"), format_currency(x.amount)]), () =>
+					frappe.call({ method: VS_API + "confirm_payment", args: { payment: x.name }, freeze: true }).then((rr) => {
+						if (rr.message) { frappe.show_alert({ message: __("Payment confirm ho gayi"), indicator: "green" }, 4); this.render(); }
+					}));
+			});
+			this.$root.find(".vs-pno").on("click", (e) => {
+				const x = rows[cint($(e.currentTarget).attr("data-i"))];
+				frappe.prompt({ fieldtype: "Data", fieldname: "reason", label: __("Wajah (optional)") }, (v) =>
+					frappe.call({ method: VS_API + "reject_payment", args: { payment: x.name, reason: v.reason || "" }, freeze: true }).then((rr) => {
+						if (rr.message) { frappe.show_alert({ message: __("Payment reject kar di"), indicator: "orange" }, 4); this.render(); }
+					}), __("Reject karein"), __("Reject"));
 			});
 		});
 	}
@@ -553,25 +573,28 @@ class VeneerScan {
 
 	view_pay() {
 		const h = this.bill;
+		const owner = frappe.user.has_role("System Manager");
+		const due = Math.max(flt(h.outstanding) - flt(h.pending_amount), 0);
 		this.pay_mode = this.pay_mode || "cash";
 		this.$root.html(`
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Payment")}</b></div>
 			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div>
-				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(h.outstanding)}</b></div></div>
+				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(due)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div></div>
 			<div class="vs-btns" style="margin:10px 0">
 				<button class="btn ${this.pay_mode === "cash" ? "btn-primary" : "btn-default"} vs-pm" data-m="cash" style="flex:1">💵 ${__("Cash")}</button>
 				<button class="btn ${this.pay_mode === "online" ? "btn-primary" : "btn-default"} vs-pm" data-m="online" style="flex:1">🏦 ${__("Online Transfer")}</button></div>
-			<label>${__("Amount")}</label><input class="form-control vs-pamt" inputmode="decimal" value="${flt(h.outstanding)}">
+			<label>${__("Amount")}</label><input class="form-control vs-pamt" inputmode="decimal" value="${due}">
 			<label style="margin-top:8px">${__("Discount (agar diya)")}</label><input class="form-control vs-pdis" inputmode="decimal" placeholder="0">
 			${this.pay_mode === "online" ? `<label style="margin-top:8px">${__("Reference / Transaction ID")} *</label><input class="form-control vs-pref">` : ""}
 			<label style="margin-top:8px">${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
-			<div class="vs-muted" style="margin-top:6px">${this.pay_mode === "cash" ? __("Cash aap ke apne khate mein jayega, jab tak owner ko jama na karwayein.") : __("Paise company ke bank account mein darj honge.")}</div>
+			<div class="vs-muted" style="margin-top:6px">${owner
+				? (this.pay_mode === "cash" ? __("Cash seedha Cash account mein darj hoga.") : __("Paise company ke bank account mein darj honge."))
+				: (this.pay_mode === "cash" ? __("Ye cash owner ko dena hai. Owner ke tick karne par payment darj hogi.") : __("Owner bank mein check karke confirm karenge, tab payment darj hogi."))}</div>
 			<div class="vs-total vs-pcalc"></div>
 			<button class="btn vs-big vs-blue vs-pgo">${__("Confirm: Payment")}</button>`);
 		const calc = () => {
 			const a = flt(this.$root.find(".vs-pamt").val()), dsc = flt(this.$root.find(".vs-pdis").val());
-			const left = flt(h.outstanding) - a - dsc;
-			this.$root.find(".vs-pcalc").html(`${__("Is ke baad baqi")}: ${format_currency(left)}`);
+			this.$root.find(".vs-pcalc").html(`${__("Is ke baad baqi")}: ${format_currency(due - a - dsc)}`);
 		};
 		this.$root.find(".vs-pamt, .vs-pdis").on("input", calc);
 		calc();
@@ -584,28 +607,42 @@ class VeneerScan {
 			if (amount + discount <= 0) { frappe.msgprint(__("Amount likhein.")); return; }
 			if (this.pay_mode === "online" && !reference) { frappe.msgprint(__("Online payment ka Reference / Transaction ID likhna zaroori hai.")); return; }
 			const msg = `${this.pay_mode === "cash" ? __("Cash") : __("Online")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}`;
-			frappe.confirm(msg, () => frappe.call({ method: VS_API + "record_payment", freeze: true,
-				args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference } }).then(async (r) => {
-				if (!r.message) return;
-				if (file) await this.attach(file, "Payment Entry", r.message.name);
-				frappe.msgprint({ title: __("Payment darj ho gayi"), indicator: "green",
-					message: `${this.esc(r.message.name)}<br>${__("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
+			frappe.confirm(msg, async () => {
+				const image = file ? await this.shrink(file) : null;
+				const r = await frappe.call({ method: VS_API + "record_payment", freeze: true,
+					args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference, image } });
+				if (!r || !r.message) return;
+				frappe.msgprint(r.message.status === "pending"
+					? { title: __("Payment owner ko bhej di"), indicator: "orange", message: __("Owner ke confirm karne par darj hogi.") }
+					: { title: __("Payment darj ho gayi"), indicator: "green",
+						message: `${this.esc(r.message.name)}<br>${__("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
 				this.pay_mode = null;
 				this.view = "history";
 				this.render();
-			}));
+			});
 		});
 	}
 
-	attach(file, doctype, docname) {
-		const fd = new FormData();
-		fd.append("file", file, file.name);
-		fd.append("doctype", doctype);
-		fd.append("docname", docname);
-		fd.append("is_private", 1);
-		return fetch("/api/method/upload_file", { method: "POST", body: fd, headers: { "X-Frappe-CSRF-Token": frappe.csrf_token } })
-			.then((r) => { if (!r.ok) frappe.show_alert({ message: __("Picture upload nahi hui"), indicator: "red" }, 6); })
-			.catch(() => frappe.show_alert({ message: __("Picture upload nahi hui"), indicator: "red" }, 6));
+	shrink(file) {
+		// phone photos are big: send a 1600px JPEG (a PDF goes as it is)
+		return new Promise((resolve) => {
+			const reader = new FileReader();
+			reader.onload = () => {
+				if (!file.type.startsWith("image/")) { resolve(reader.result); return; }
+				const img = new Image();
+				img.onload = () => {
+					const k = Math.min(1, 1600 / Math.max(img.width, img.height));
+					const c = document.createElement("canvas");
+					c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+					c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+					resolve(c.toDataURL("image/jpeg", 0.8));
+				};
+				img.onerror = () => resolve(reader.result);
+				img.src = reader.result;
+			};
+			reader.onerror = () => resolve(null);
+			reader.readAsDataURL(file);
+		});
 	}
 
 	share(invoice, how) {
@@ -613,24 +650,36 @@ class VeneerScan {
 			const m = r.message;
 			if (!m) return;
 			const go = async () => {
-				if (how === "print") { window.open(m.print, "_blank"); return; }
-				if (how === "wa") {
-					if (!m.wa) frappe.show_alert({ message: __("Customer ka phone number nahi mila, WhatsApp mein khud chunein."), indicator: "orange" }, 6);
-					const wa = `https://wa.me/${m.wa || ""}?text=${encodeURIComponent(m.message)}`;
-					if (!window.open(wa, "_blank")) window.location.href = wa;
-					return;
-				}
+				if (how === "print") { if (!window.open(m.print, "_blank")) window.location.href = m.print; return; }
+				const wa_link = `https://wa.me/${m.wa || ""}?text=${encodeURIComponent(m.message)}`;
+				if (how === "wa") { if (!window.open(wa_link, "_blank")) window.location.href = wa_link; return; }
+				// PDF as a file: load it first, then share it from a fresh tap (phones only share on a tap)
+				let file = null;
 				try {
+					frappe.show_alert({ message: __("PDF tayyar ho raha hai..."), indicator: "blue" }, 3);
 					const blob = await (await fetch(m.pdf)).blob();
-					const file = new File([blob], `${invoice}.pdf`, { type: "application/pdf" });
-					if (navigator.canShare && navigator.canShare({ files: [file] })) {
+					file = new File([blob], `${invoice}.pdf`, { type: "application/pdf" });
+				} catch (e) { file = null; }
+				const can = file && navigator.canShare && navigator.canShare({ files: [file] });
+				const phone = m.wa ? "0" + m.wa.slice(2) : "";
+				const d = new frappe.ui.Dialog({ title: __("Bill WhatsApp par bhejein"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+				d.fields_dict.h.$wrapper.html(`
+					<div style="font-size:15px;margin-bottom:8px">${__("Customer")}: <b>${this.esc(phone || __("number nahi mila"))}</b></div>
+					${can ? `<button class="btn btn-success vs-sh" style="width:100%;margin-bottom:6px">📄 ${__("PDF bhejein")}</button>
+						<div class="vs-muted" style="margin-bottom:10px">${__("WhatsApp chunein, phir search mein number paste karein (number copy ho chuka hoga).")}</div>`
+						: `<div class="vs-muted" style="margin-bottom:10px">${__("Is phone/app mein file share nahi ho sakti. Link wala button istemal karein.")}</div>`}
+					<button class="btn btn-default vs-lnk" style="width:100%">🔗 ${__("Seedha is number par bill ka link bhejein")}</button>`);
+				d.$wrapper.find(".vs-sh").on("click", async () => {
+					try { if (phone && navigator.clipboard) await navigator.clipboard.writeText(phone); } catch (e) { /* ignore */ }
+					try {
 						await navigator.share({ files: [file], title: invoice, text: m.message.split("\nBill (PDF)")[0] });
-						return;
+						d.hide();
+					} catch (err) {
+						if (!err || err.name !== "AbortError") frappe.show_alert({ message: __("Share nahi hua, link wala button try karein."), indicator: "red" }, 5);
 					}
-				} catch (err) {
-					if (err && err.name === "AbortError") return;
-				}
-				if (!window.open(m.pdf, "_blank")) window.location.href = m.pdf;
+				});
+				d.$wrapper.find(".vs-lnk").on("click", () => { d.hide(); if (!window.open(wa_link, "_blank")) window.location.href = wa_link; });
+				d.show();
 			};
 			if (m.draft) frappe.confirm(__("Ye bill abhi Draft hai (rate/amount final nahi). Phir bhi bhejein?"), go);
 			else go();
@@ -884,6 +933,8 @@ class VeneerScan {
 			.vs-center { text-align: center; margin-bottom: 10px; }
 			.vs-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 			.vs-hline { font-size: 13px; margin-top: 3px; }
+			.vs-pend { border-color: #f0ad4e; }
+			.vs-prow { border-top: 1px dashed var(--border-color); margin-top: 6px; padding-top: 6px; }
 			.vs-newcust { width: 100%; margin-bottom: 8px; font-weight: 600; }
 			.vs-wrow { display: flex; align-items: center; gap: 4px; margin: 6px 0; }
 			.vs-wrow input { width: 64px; height: 34px; padding: 4px 6px; font-size: 15px; }

@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.16): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.20): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -753,6 +753,7 @@ def sale_history(txt=None):
 			"status": si.status,
 			"total": flt(si.rounded_total or si.grand_total),
 			"outstanding": flt(si.outstanding_amount),
+			"pending_amount": _pending_total(si.name) if si.docstatus == 1 else 0,
 			"project_sale": project_sale,
 			"sold_by": _user_label(si.owner),
 			"payments": _payments(si.name) if si.docstatus == 1 else [],
@@ -858,20 +859,31 @@ def make_return(invoice, lines, refund=None):
 		"mode": ("bill" if not self_outstanding else refund)}
 
 	if self_outstanding and refund == "cash":
-		if not frappe.has_permission("Payment Entry", "create"):
-			out["cash_pending"] = True
-		else:
-			from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
-
-			pe = get_payment_entry("Sales Invoice", ret.name, bank_account="Cash - UTPL")
-			pe.mode_of_payment = "Cash"
-			pe.posting_date = nowdate()
-			pe.reference_no = ret.name
-			pe.reference_date = nowdate()
-			pe.remarks = "Cash wapis - veneer return {0} (bill {1})".format(ret.name, si.name)
-			pe.insert()
+		ret.reload()
+		back_amt = abs(flt(ret.outstanding_amount))
+		cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+		pe = frappe.get_doc({
+			"doctype": "Payment Entry", "payment_type": "Pay", "company": si.company, "posting_date": nowdate(),
+			"mode_of_payment": "Cash", "party_type": "Customer", "party": si.customer,
+			"paid_from": MAIN_CASH, "paid_to": si.debit_to, "paid_amount": back_amt, "received_amount": back_amt,
+			"reference_no": ret.name, "reference_date": nowdate(), "cost_center": cc, "custom_remarks": 1,
+			"remarks": "{0} Cash wapis - veneer return {1} (bill {2}) by {3}".format(SCAN_TAG, ret.name, si.name,
+				_user_label(frappe.session.user)),
+			"references": [{"reference_doctype": "Sales Invoice", "reference_name": ret.name, "allocated_amount": -back_amt}],
+		})
+		pe.flags.ignore_permissions = True
+		pe.insert()
+		if _is_owner():
 			pe.submit()
-			out["payment"] = pe.name
+		else:
+			out["cash_pending"] = True
+			_notify_owners(_("Confirm karein: {0} ne return par Rs {1} cash wapis diye - {2}").format(
+				_user_label(frappe.session.user), frappe.utils.fmt_money(abs(pe.paid_amount), precision=0), si.customer_name),
+				"Payment Entry", pe.name)
+		out["payment"] = pe.name
+	if not _is_owner():
+		_notify_owners(_("{0} ne veneer return kiya: {1} ({2}), Rs {3}").format(_user_label(frappe.session.user), ret.name,
+			si.customer_name, frappe.utils.fmt_money(out["amount"], precision=0)), "Sales Invoice", ret.name)
 	return out
 
 
@@ -890,7 +902,7 @@ def share_bill(invoice):
 	_check_role()
 	si = frappe.get_doc("Sales Invoice", invoice)
 	si.check_permission("read")
-	key = si.get_document_share_key()
+	key = si.get_document_share_key(expires_on=frappe.utils.add_days(nowdate(), 60))
 	from urllib.parse import urlencode
 
 	q = urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "key": key})
@@ -905,11 +917,16 @@ def share_bill(invoice):
 		"print": "/printview?" + urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "trigger_print": 1})}
 
 
-# ---------------------------------------------------------------- rates, submit, payments, cash in hand
+# ---------------------------------------------------------------- rates, submit, payments (owner confirms)
+#
+# Payments taken by staff are kept as DRAFT Payment Entries (nothing hits the books) until the owner confirms
+# them: cash when he has received it, online after checking the transaction in the bank. The owner's own
+# payments are booked straight away. Staff never see online money except what they entered themselves.
 
 MAIN_CASH = "Cash - UTPL"
 BANK_ACCOUNT = "3440301000003202 - AUM Trading - UTPL"
 DISCOUNT_ACCOUNT = "Discount Account - UTPL"
+SCAN_TAG = "[Veneer Scan]"
 
 
 def _is_owner():
@@ -918,30 +935,6 @@ def _is_owner():
 
 def _user_label(user):
 	return frappe.utils.get_fullname(user) or user
-
-
-def _company():
-	return frappe.db.get_value("Account", MAIN_CASH, "company")
-
-
-def _cash_account(user=None, create=True):
-	"""The cash-in-hand account of a user, e.g. "Cash - Fawad - UTPL" (under the same group as main Cash)."""
-	user = user or frappe.session.user
-	first = (frappe.db.get_value("User", user, "first_name") or user.split("@")[0]).split()[0].strip().title()
-	abbr = frappe.db.get_value("Company", _company(), "abbr")
-	name = "Cash - {0} - {1}".format(first, abbr)
-	if frappe.db.exists("Account", name) or not create:
-		return name if frappe.db.exists("Account", name) else None
-	parent = frappe.db.get_value("Account", MAIN_CASH, "parent_account")
-	acc = frappe.get_doc({"doctype": "Account", "account_name": "Cash - " + first, "parent_account": parent,
-		"company": _company(), "account_type": "Cash", "root_type": "Asset", "is_group": 0})
-	acc.insert(ignore_permissions=True)
-	return acc.name
-
-
-def _balance(account):
-	return flt(frappe.db.sql(
-		"select sum(debit) - sum(credit) from `tabGL Entry` where account = %s and is_cancelled = 0", (account,))[0][0])
 
 
 def _notify_owners(subject, doctype, name):
@@ -953,28 +946,68 @@ def _notify_owners(subject, doctype, name):
 			"document_type": doctype, "document_name": name}).insert(ignore_permissions=True)
 
 
+def _notify_user(user, subject, doctype, name):
+	if user and user not in ("Administrator", "Guest", frappe.session.user):
+		frappe.get_doc({"doctype": "Notification Log", "for_user": user, "type": "Alert", "subject": subject,
+			"document_type": doctype, "document_name": name}).insert(ignore_permissions=True)
+
+
+def _pe_mode(paid_to, paid_from=None, payment_type="Receive"):
+	acc = paid_to if payment_type == "Receive" else paid_from
+	return "online" if frappe.db.get_value("Account", acc, "account_type") == "Bank" else "cash"
+
+
+def _pe_rows(where, args):
+	return frappe.db.sql(
+		f"""select p.name, p.posting_date, p.docstatus, p.payment_type, p.paid_to, p.paid_from, p.paid_amount,
+			p.reference_no, p.owner, p.party_name, p.remarks, r.reference_name as invoice, r.allocated_amount,
+			(select sum(d.amount) from `tabPayment Entry Deduction` d where d.parent = p.name) as discount,
+			(select group_concat(f.file_url) from `tabFile` f where f.attached_to_doctype = 'Payment Entry'
+				and f.attached_to_name = p.name) as files
+		from `tabPayment Entry` p left join `tabPayment Entry Reference` r on r.parent = p.name
+		where {where} order by p.creation desc""",
+		args, as_dict=True)
+
+
+def _pe_dict(r):
+	return {"name": r.name, "date": str(r.posting_date), "pending": r.docstatus == 0,
+		"mode": _pe_mode(r.paid_to, r.paid_from, r.payment_type), "type": r.payment_type,
+		"amount": flt(r.paid_amount), "discount": flt(r.discount), "reference": r.reference_no,
+		"by": _user_label(r.owner), "by_user": r.owner, "party": r.party_name, "invoice": r.invoice,
+		"files": [f for f in (r.files or "").split(",") if f]}
+
+
 def _payments(invoice):
-	"""Payments against a bill. Online details are only for the owner."""
+	"""Payments against a bill, booked and pending. Online money is shown only to the owner, and to the
+	person who entered a still-pending one."""
 	owner = _is_owner()
-	rows = frappe.db.sql(
-		"""select p.name, p.posting_date, p.paid_to, p.paid_amount, p.reference_no, p.owner, r.allocated_amount,
-			(select sum(d.amount) from `tabPayment Entry Deduction` d where d.parent = p.name) as discount
-		from `tabPayment Entry Reference` r join `tabPayment Entry` p on p.name = r.parent
-		where r.reference_doctype = 'Sales Invoice' and r.reference_name = %s and p.docstatus = 1
-		order by p.posting_date""", (invoice,), as_dict=True)
 	out = []
-	for r in rows:
-		online = frappe.db.get_value("Account", r.paid_to, "account_type") == "Bank"
-		if online and not owner:
-			out.append({"mode": "online", "hidden": True})
+	for r in _pe_rows("r.reference_doctype = 'Sales Invoice' and r.reference_name = %s and p.docstatus < 2", (invoice,)):
+		d = _pe_dict(r)
+		if d["mode"] == "online" and not owner and not (d["pending"] and r.owner == frappe.session.user):
 			continue
-		holder = None
-		if not online:
-			holder = r.paid_to.replace("Cash - ", "").rsplit(" - ", 1)[0] if r.paid_to != MAIN_CASH else None
-		out.append({"name": r.name, "date": str(r.posting_date), "mode": "online" if online else "cash",
-			"amount": flt(r.paid_amount), "discount": flt(r.discount), "reference": r.reference_no if online else None,
-			"by": _user_label(r.owner), "holder": holder})
+		out.append(d)
 	return out
+
+
+def _pending_total(invoice):
+	return flt(frappe.db.sql(
+		"""select sum(r.allocated_amount) from `tabPayment Entry Reference` r join `tabPayment Entry` p on p.name = r.parent
+		where r.reference_doctype = 'Sales Invoice' and r.reference_name = %s and p.docstatus = 0""", (invoice,))[0][0])
+
+
+def _save_picture(image, image_name, doctype, name):
+	"""image = data URL from the phone (already shrunk there)."""
+	if not image:
+		return None
+	import base64 as b64
+
+	header, _sep, data = image.partition(",")
+	ext = "jpg" if "jpeg" in header or "jpg" in header else ("png" if "png" in header else ("pdf" if "pdf" in header else "jpg"))
+	f = frappe.get_doc({"doctype": "File", "file_name": "{0}-{1}.{2}".format(name, frappe.generate_hash(length=5), ext),
+		"attached_to_doctype": doctype, "attached_to_name": name, "is_private": 1, "content": b64.b64decode(data)})
+	f.insert(ignore_permissions=True)
+	return f.file_url
 
 
 @frappe.whitelist()
@@ -986,6 +1019,9 @@ def submit_bill(invoice, rates):
 	si = frappe.get_doc("Sales Invoice", invoice)
 	if si.docstatus != 0:
 		frappe.throw(_("Ye bill pehle hi submit ho chuka hai."))
+	if not _is_owner() and (_is_project_sale(si) or si.is_return or any(not r.batch_no for r in si.items)):
+		# staff may only finish veneer sales made from scan; project and other bills stay with the owner
+		frappe.throw(_("Ye veneer sale ka bill nahi. Isay sirf owner submit kar sakta hai."), frappe.PermissionError)
 	for r in si.items:
 		if r.name in rates:
 			r.rate = flt(rates[r.name])
@@ -1000,34 +1036,36 @@ def submit_bill(invoice, rates):
 	si.submit()
 	if not _is_owner():
 		_notify_owners(_("{0} ne veneer bill submit kiya: {1} ({2}), Rs {3}").format(
-			_user_label(frappe.session.user), si.name, si.customer_name, frappe.utils.fmt_money(si.rounded_total or si.grand_total, precision=0)),
-			"Sales Invoice", si.name)
+			_user_label(frappe.session.user), si.name, si.customer_name,
+			frappe.utils.fmt_money(si.rounded_total or si.grand_total, precision=0)), "Sales Invoice", si.name)
 	return {"name": si.name, "total": flt(si.rounded_total or si.grand_total)}
 
 
 @frappe.whitelist()
-def record_payment(invoice, mode, amount, discount=0, reference=None):
-	"""Payment against a submitted veneer bill. Cash goes to the receiving user's own cash account (it stays
-	with them until handed over); online goes to the company bank account and needs the transaction ID."""
+def record_payment(invoice, mode, amount, discount=0, reference=None, image=None):
+	"""Payment against a submitted veneer bill. The owner's is booked at once; anyone else's waits as a draft
+	until the owner confirms it (cash: when he gets the cash; online: after checking the bank)."""
 	_check_role()
 	amount, discount = flt(amount), flt(discount)
 	si = frappe.get_doc("Sales Invoice", invoice)
 	if si.docstatus != 1:
 		frappe.throw(_("Pehle bill submit karein."))
-	due = flt(si.outstanding_amount)
+	due = flt(si.outstanding_amount) - _pending_total(si.name)
 	if amount <= 0 and discount <= 0:
 		frappe.throw(_("Amount likhein."))
 	if amount + discount > due + 0.99:
-		frappe.throw(_("Amount + discount ({0}) bill ke baqi ({1}) se zyada hai.").format(amount + discount, due))
+		frappe.throw(_("Amount + discount ({0}) baqi raqam ({1}) se zyada hai (pending payments bhi gine gaye hain).").format(
+			amount + discount, flt(due, 2)))
+	reference = (reference or "").strip()
 	if mode == "online":
-		reference = (reference or "").strip()
 		if not reference:
 			frappe.throw(_("Online payment ka Reference / Transaction ID likhna zaroori hai."))
-		paid_to = BANK_ACCOUNT
-		mop = "Wire Transfer" if frappe.db.exists("Mode of Payment", "Wire Transfer") else None
+		dup = frappe.db.get_value("Payment Entry", {"reference_no": reference, "docstatus": ["<", 2], "paid_to": BANK_ACCOUNT}, "name")
+		if dup:
+			frappe.throw(_("Ye Reference ID pehle hi ek payment mein lagi hai: {0}").format(dup))
+		paid_to, mop = BANK_ACCOUNT, ("Wire Transfer" if frappe.db.exists("Mode of Payment", "Wire Transfer") else None)
 	elif mode == "cash":
-		paid_to = _cash_account()
-		mop = "Cash"
+		paid_to, mop = MAIN_CASH, "Cash"
 	else:
 		frappe.throw(_("Cash ya Online chunein."))
 	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
@@ -1036,54 +1074,82 @@ def record_payment(invoice, mode, amount, discount=0, reference=None):
 		"mode_of_payment": mop, "party_type": "Customer", "party": si.customer,
 		"paid_from": si.debit_to, "paid_to": paid_to, "paid_amount": amount, "received_amount": amount,
 		"reference_no": reference or None, "reference_date": nowdate() if reference else None, "cost_center": cc,
-		"remarks": "{0} payment for {1} ({2}) - received by {3}".format(mode.title(), si.name, si.customer_name,
-			_user_label(frappe.session.user)),
+		"custom_remarks": 1,  # keep the tag: ERPNext rewrites remarks otherwise
+		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}".format(SCAN_TAG, mode.title(), si.name,
+			si.customer_name, _user_label(frappe.session.user)),
 		"references": [{"reference_doctype": "Sales Invoice", "reference_name": si.name,
 			"allocated_amount": flt(amount + discount, 2)}],
 		"deductions": [{"account": DISCOUNT_ACCOUNT, "cost_center": cc, "amount": discount, "description": "Discount"}] if discount else [],
 	})
 	pe.flags.ignore_permissions = True
 	pe.insert()
+	_save_picture(image, None, "Payment Entry", pe.name)
+	if _is_owner():
+		pe.submit()
+		status = "booked"
+	else:
+		status = "pending"
+		_notify_owners(_("Confirm karein: {0} ne {1} Rs {2} liye{3} - {4} ({5})").format(
+			_user_label(frappe.session.user), "Cash" if mode == "cash" else "Online",
+			frappe.utils.fmt_money(amount, precision=0), (", discount Rs " + frappe.utils.fmt_money(discount, precision=0)) if discount else "",
+			si.customer_name, si.name), "Payment Entry", pe.name)
+	return {"name": pe.name, "status": status,
+		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
+
+
+@frappe.whitelist()
+def pending_payments():
+	"""Owner: everything waiting for him, with a total per person. Others: only what they entered themselves."""
+	_check_role()
+	owner = _is_owner()
+	where = "p.docstatus = 0 and p.remarks like %s"
+	args = [SCAN_TAG + "%"]
+	if not owner:
+		where += " and p.owner = %s"
+		args.append(frappe.session.user)
+	rows = [_pe_dict(r) for r in _pe_rows(where, args)]
+	people = {}
+	for d in rows:
+		if d["mode"] == "cash":  # cash taken minus cash given back on returns = what he owes the owner
+			sign = 1 if d["type"] == "Receive" else -1
+			people[d["by"]] = flt(people.get(d["by"], 0) + sign * d["amount"], 2)
+	return {"owner": owner, "rows": rows, "cash_by_person": people}
+
+
+@frappe.whitelist()
+def confirm_payment(payment):
+	"""Owner only: cash received / online checked in the bank -> book the payment."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Sirf owner confirm kar sakta hai."), frappe.PermissionError)
+	pe = frappe.get_doc("Payment Entry", payment)
+	if pe.docstatus != 0 or not (pe.remarks or "").startswith(SCAN_TAG):
+		frappe.throw(_("Ye payment confirm ke liye pending nahi."))
+	if _pe_mode(pe.paid_to, pe.paid_from, pe.payment_type) == "cash":
+		pe.posting_date = nowdate()  # cash is in the company's hands from today
+	pe.set_posting_time = 1
+	pe.save()
 	pe.submit()
-	if not _is_owner():
-		_notify_owners(_("{0} ne {1} payment li: {2} Rs {3}").format(_user_label(frappe.session.user),
-			"Cash" if mode == "cash" else "Online", si.name, frappe.utils.fmt_money(amount, precision=0)), "Payment Entry", pe.name)
-	return {"name": pe.name, "outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
+	_notify_user(pe.owner, _("Owner ne payment confirm kar di: {0}, Rs {1}").format(pe.name, frappe.utils.fmt_money(pe.paid_amount, precision=0)),
+		"Payment Entry", pe.name)
+	return {"name": pe.name}
 
 
 @frappe.whitelist()
-def cash_in_hand():
-	"""Owner: cash lying with each person. Others: only their own."""
-	_check_role()
-	parent = frappe.db.get_value("Account", MAIN_CASH, "parent_account")
-	accounts = frappe.get_all("Account", filters={"parent_account": parent, "name": ["like", "Cash - %"],
-		"account_type": "Cash", "is_group": 0}, pluck="name")
-	mine = _cash_account(create=False)
-	out = []
-	for a in accounts:
-		if a == MAIN_CASH or (not _is_owner() and a != mine):
-			continue
-		out.append({"account": a, "who": a.replace("Cash - ", "").rsplit(" - ", 1)[0], "balance": _balance(a)})
-	return {"owner": _is_owner(), "rows": out}
-
-
-@frappe.whitelist()
-def cash_handover(account, amount):
-	"""Owner only: cash received from a person moves from their cash account into main Cash."""
+def reject_payment(payment, reason=None):
+	"""Owner only: throw away a pending payment (wrong amount, money not received ...)."""
 	_check_role()
 	if not _is_owner():
-		frappe.throw(_("Sirf owner cash jama kar sakta hai."), frappe.PermissionError)
-	amount = flt(amount)
-	if amount <= 0 or amount > _balance(account) + 0.99:
-		frappe.throw(_("Amount sahi likhein (is ke paas {0} hain).").format(_balance(account)))
-	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
-	je = frappe.get_doc({"doctype": "Journal Entry", "voucher_type": "Cash Entry", "company": _company(), "posting_date": nowdate(),
-		"user_remark": "Cash jama: {0} se Rs {1}".format(account, amount),
-		"accounts": [{"account": MAIN_CASH, "debit_in_account_currency": amount, "cost_center": cc},
-			{"account": account, "credit_in_account_currency": amount, "cost_center": cc}]})
-	je.insert()
-	je.submit()
-	return {"name": je.name, "left": _balance(account)}
+		frappe.throw(_("Sirf owner reject kar sakta hai."), frappe.PermissionError)
+	pe = frappe.get_doc("Payment Entry", payment)
+	if pe.docstatus != 0 or not (pe.remarks or "").startswith(SCAN_TAG):
+		frappe.throw(_("Ye payment pending nahi."))
+	creator, amount = pe.owner, pe.paid_amount
+	invoice = pe.references[0].reference_name if pe.references else None
+	frappe.delete_doc("Payment Entry", pe.name, ignore_permissions=True)
+	_notify_user(creator, _("Owner ne payment reject ki: Rs {0}{1}{2}").format(frappe.utils.fmt_money(amount, precision=0),
+		(" (" + invoice + ")") if invoice else "", (" - " + reason) if reason else ""), "Sales Invoice", invoice)
+	return {"ok": True}
 
 
 # ---------------------------------------------------------------- print helper
