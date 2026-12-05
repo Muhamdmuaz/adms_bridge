@@ -474,10 +474,8 @@ class VeneerScan {
 					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
 					${(h.return_pending || []).length ? `<div class="vs-warn-txt"><small>↩️ ${__("Return owner confirm ka intezar")}: ${h.return_pending.map((n) => this.esc(n)).join(", ")}</small></div>` : ""}
 					<div class="vs-muted"><small>${__("Sale")}: ${this.esc(h.sold_by)}</small></div>
-					${(h.payments || []).map((x) => `<div class="vs-hline">${x.mode === "cash" ? "💵" : "🏦"}
-						${x.type === "Pay" ? __("Wapis diye") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}
+					${(h.payments || []).map((x) => `<div class="vs-hline">${this.pay_label(x)}
 						${x.mode === "online" && x.reference ? ` &middot; Ref ${this.esc(x.reference)}` : ""}
-						${x.discount ? ` &middot; ${__("Discount")} ${format_currency(x.discount)}` : ""}
 						&middot; ${this.esc(x.by)}
 						${x.pending ? ` &middot; <span class="vs-warn-txt">${__("owner confirm ka intezar")}</span>` : ""}</div>`).join("")}
 					<div class="vs-btns" style="margin-top:8px">
@@ -497,6 +495,13 @@ class VeneerScan {
 			$list.find(".vs-bill").on("click", (e) => { this.bill = pick(e); this.view = "bill"; this.render(); });
 			$list.find(".vs-pay").on("click", (e) => { this.bill = pick(e); this.view = "pay"; this.render(); });
 		});
+	}
+
+	pay_label(x) {
+		if (x.mode === "discount") return `🏷️ ${__("Sirf discount")} ${format_currency(x.discount)}`;
+		const icon = x.mode === "cash" ? "💵" : "🏦";
+		const what = x.type === "Pay" ? __("Cash wapis (return)") : (x.mode === "cash" ? __("Cash") : __("Online"));
+		return `${icon} ${what} ${format_currency(x.amount)}${x.discount ? ` + ${__("Discount")} ${format_currency(x.discount)}` : ""}`;
 	}
 
 	load_pending() {
@@ -521,13 +526,12 @@ class VeneerScan {
 							<button class="btn btn-xs btn-default vs-rno" data-i="${i}">✗ ${__("Reject")}</button></div>` : ""}
 					</div>`).join("")}
 					${rows.map((x, i) => `<div class="vs-prow">
-						<div>${x.mode === "cash" ? "💵" : "🏦"} <b>${x.type === "Pay" ? __("Cash wapis (return)") : (x.mode === "cash" ? __("Cash") : __("Online"))} ${format_currency(x.amount)}</b>
-							${x.discount ? ` + ${__("Discount")} ${format_currency(x.discount)}` : ""}</div>
+						<div><b>${this.pay_label(x)}</b></div>
 						<div class="vs-muted"><small>${this.esc(x.party || "")} &middot; ${this.esc(x.invoice || "")} &middot; ${this.esc(x.by)} &middot; ${frappe.datetime.str_to_user(x.date)}
 							${x.reference ? ` &middot; Ref <b>${this.esc(x.reference)}</b>` : ""}</small></div>
 						${(x.files || []).map((f) => `<a href="${encodeURI(f)}" target="_blank">📎 ${__("Picture")}</a>`).join(" ")}
 						${m.owner ? `<div class="vs-btns" style="margin-top:4px">
-							<button class="btn btn-xs btn-success vs-pok" data-i="${i}">✓ ${x.mode === "cash" ? (x.type === "Pay" ? __("Hisaab mein minus") : __("Cash mil gaya")) : __("Bank mein aa gaye")}</button>
+							<button class="btn btn-xs btn-success vs-pok" data-i="${i}">✓ ${x.mode === "discount" ? __("Discount theek hai") : x.mode === "cash" ? (x.type === "Pay" ? __("Hisaab mein minus") : __("Cash mil gaya")) : __("Bank mein aa gaye")}</button>
 							<button class="btn btn-xs btn-default vs-pno" data-i="${i}">✗ ${__("Reject")}</button></div>` : ""}
 					</div>`).join("")}</div>`;
 			}
@@ -541,7 +545,7 @@ class VeneerScan {
 			this.$root.find(".vs-cash").html(html);
 			this.$root.find(".vs-pok").on("click", (e) => {
 				const x = rows[cint($(e.currentTarget).attr("data-i"))];
-				frappe.confirm(__("{0} {1} confirm karein?", [x.type === "Pay" ? __("Cash wapis") : (x.mode === "cash" ? __("Cash") : __("Online")), format_currency(x.amount)]), () =>
+				frappe.confirm(__("{0} confirm karein?", [this.pay_label(x)]), () =>
 					frappe.call({ method: VS_API + "confirm_payment", args: { payment: x.name }, freeze: true }).then((rr) => {
 						if (rr.message) { frappe.show_alert({ message: __("Confirm ho gaya"), indicator: "green" }, 4); this.render(); }
 					}));
@@ -627,6 +631,7 @@ class VeneerScan {
 				<button class="btn ${this.pay_mode === "online" ? "btn-primary" : "btn-default"} vs-pm" data-m="online" style="flex:1">🏦 ${__("Online Transfer")}</button></div>
 			<label>${__("Amount")}</label><input class="form-control vs-pamt" inputmode="decimal" value="${due}">
 			<label style="margin-top:8px">${__("Discount (agar diya)")}</label><input class="form-control vs-pdis" inputmode="decimal" placeholder="0">
+			<div class="vs-muted"><small>${__("Sirf discount dena ho (paisa nahi aaya) to Amount 0 likhein.")}</small></div>
 			${this.pay_mode === "online" ? `<label style="margin-top:8px">${__("Reference / Transaction ID")} *</label><input class="form-control vs-pref">` : ""}
 			<label style="margin-top:8px">${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
 			<div class="vs-muted" style="margin-top:6px">${owner
@@ -647,8 +652,10 @@ class VeneerScan {
 			const reference = (this.$root.find(".vs-pref").val() || "").trim();
 			const file = (this.$root.find(".vs-pimg")[0].files || [])[0];
 			if (amount + discount <= 0) { frappe.msgprint(__("Amount likhein.")); return; }
-			if (this.pay_mode === "online" && !reference) { frappe.msgprint(__("Online payment ka Reference / Transaction ID likhna zaroori hai.")); return; }
-			const msg = `${this.pay_mode === "cash" ? __("Cash") : __("Online")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}`;
+			if (amount > 0 && this.pay_mode === "online" && !reference) { frappe.msgprint(__("Online payment ka Reference / Transaction ID likhna zaroori hai.")); return; }
+			const msg = amount > 0
+				? `${this.pay_mode === "cash" ? __("Cash") : __("Online")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}`
+				: `${__("Sirf discount")}: <b>${format_currency(discount)}</b> (${__("koi paisa nahi")})`;
 			frappe.confirm(msg, async () => {
 				const image = file ? await this.shrink(file) : null;
 				const r = await frappe.call({ method: VS_API + "record_payment", freeze: true,

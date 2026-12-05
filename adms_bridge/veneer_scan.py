@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.21): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.22): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -1025,9 +1025,30 @@ def _pe_rows(where, args):
 
 
 def _pe_dict(r):
-	return {"name": r.name, "date": str(r.posting_date), "pending": r.docstatus == 0,
+	return {"doctype": "Payment Entry", "name": r.name, "date": str(r.posting_date), "pending": r.docstatus == 0,
 		"mode": _pe_mode(r.paid_to, r.paid_from, r.payment_type), "type": r.payment_type,
 		"amount": flt(r.paid_amount), "discount": flt(r.discount), "reference": r.reference_no,
+		"by": _user_label(r.owner), "by_user": r.owner, "party": r.party_name, "invoice": r.invoice,
+		"files": [f for f in (r.files or "").split(",") if f]}
+
+
+def _je_rows(where, args):
+	"""Discount-only entries (Journal Entry: Discount Account Dr / customer Cr against the bill)."""
+	return frappe.db.sql(
+		f"""select j.name, j.posting_date, j.docstatus, j.owner, j.user_remark, a.reference_name as invoice,
+			a.credit_in_account_currency as discount, c.customer_name as party_name,
+			(select group_concat(f.file_url) from `tabFile` f where f.attached_to_doctype = 'Journal Entry'
+				and f.attached_to_name = j.name) as files
+		from `tabJournal Entry` j
+		join `tabJournal Entry Account` a on a.parent = j.name and a.reference_type = 'Sales Invoice' and a.party_type = 'Customer'
+		left join `tabCustomer` c on c.name = a.party
+		where j.user_remark like %s and {where} order by j.creation desc""",
+		[SCAN_TAG + "%"] + list(args), as_dict=True)
+
+
+def _je_dict(r):
+	return {"doctype": "Journal Entry", "name": r.name, "date": str(r.posting_date), "pending": r.docstatus == 0,
+		"mode": "discount", "type": "Discount", "amount": 0, "discount": flt(r.discount), "reference": None,
 		"by": _user_label(r.owner), "by_user": r.owner, "party": r.party_name, "invoice": r.invoice,
 		"files": [f for f in (r.files or "").split(",") if f]}
 
@@ -1042,13 +1063,18 @@ def _payments(invoice):
 		if d["mode"] == "online" and not owner and not (d["pending"] and r.owner == frappe.session.user):
 			continue
 		out.append(d)
+	out += [_je_dict(r) for r in _je_rows("a.reference_name = %s and j.docstatus < 2", (invoice,))]
 	return out
 
 
 def _pending_total(invoice):
-	return flt(frappe.db.sql(
+	pe = flt(frappe.db.sql(
 		"""select sum(r.allocated_amount) from `tabPayment Entry Reference` r join `tabPayment Entry` p on p.name = r.parent
 		where r.reference_doctype = 'Sales Invoice' and r.reference_name = %s and p.docstatus = 0""", (invoice,))[0][0])
+	je = flt(frappe.db.sql(
+		"""select sum(a.credit_in_account_currency) from `tabJournal Entry Account` a join `tabJournal Entry` j on j.name = a.parent
+		where a.reference_type = 'Sales Invoice' and a.reference_name = %s and j.docstatus = 0""", (invoice,))[0][0])
+	return pe + je
 
 
 def _save_picture(image, image_name, doctype, name):
@@ -1137,6 +1163,8 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		frappe.throw(_("Amount + discount ({0}) baqi raqam ({1}) se zyada hai (pending payments bhi gine gaye hain).").format(
 			amount + discount, flt(due, 2)))
 	reference = (reference or "").strip()
+	if amount <= 0:
+		return _discount_only(si, discount, image)
 	if mode == "online":
 		if not reference:
 			frappe.throw(_("Online payment ka Reference / Transaction ID likhna zaroori hai."))
@@ -1177,6 +1205,43 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
 
 
+def _discount_only(si, discount, image=None):
+	"""No money now, only a discount on what is left: Discount Account Dr, customer Cr against the bill."""
+	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else frappe.get_cached_value("Company", si.company, "cost_center")
+	je = frappe.get_doc({
+		"doctype": "Journal Entry", "voucher_type": "Journal Entry", "company": si.company, "posting_date": nowdate(),
+		"user_remark": "{0} Discount on {1} ({2}) - by {3}".format(SCAN_TAG, si.name, si.customer_name, _user_label(frappe.session.user)),
+		"accounts": [
+			{"account": DISCOUNT_ACCOUNT, "debit_in_account_currency": discount, "cost_center": cc},
+			{"account": si.debit_to, "party_type": "Customer", "party": si.customer, "credit_in_account_currency": discount,
+				"reference_type": "Sales Invoice", "reference_name": si.name, "cost_center": cc},
+		],
+	})
+	je.flags.ignore_permissions = True
+	je.insert()
+	_save_picture(image, None, "Journal Entry", je.name)
+	if _is_owner():
+		je.submit()
+		status = "booked"
+	else:
+		status = "pending"
+		_notify_owners(_("Confirm karein: {0} ne discount diya Rs {1} - {2} ({3})").format(
+			_user_label(frappe.session.user), frappe.utils.fmt_money(discount, precision=0), si.customer_name, si.name),
+			"Journal Entry", je.name)
+	return {"name": je.name, "status": status,
+		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
+
+
+def _pending_doc(name):
+	"""A pending entry from Veneer Scan: a draft Payment Entry, or a draft discount Journal Entry."""
+	dt = "Journal Entry" if frappe.db.exists("Journal Entry", name) else "Payment Entry"
+	doc = frappe.get_doc(dt, name)
+	tag = doc.user_remark if dt == "Journal Entry" else doc.remarks
+	if doc.docstatus != 0 or not (tag or "").startswith(SCAN_TAG):
+		frappe.throw(_("Ye entry confirm ke liye pending nahi."))
+	return doc
+
+
 @frappe.whitelist()
 def pending_payments():
 	"""Owner: everything waiting for him, with a total per person. Others: only what they entered themselves."""
@@ -1188,6 +1253,7 @@ def pending_payments():
 		where += " and p.owner = %s"
 		args.append(frappe.session.user)
 	rows = [_pe_dict(r) for r in _pe_rows(where, args)]
+	rows += [_je_dict(r) for r in _je_rows("j.docstatus = 0" + ("" if owner else " and j.owner = %s"), [] if owner else [frappe.session.user])]
 	returns = []
 	rf = {"is_return": 1, "docstatus": 0, "remarks": ["like", SCAN_TAG + "%"]}
 	if not owner:
@@ -1231,9 +1297,13 @@ def confirm_payment(payment):
 	_check_role()
 	if not _is_owner():
 		frappe.throw(_("Sirf owner confirm kar sakta hai."), frappe.PermissionError)
-	pe = frappe.get_doc("Payment Entry", payment)
-	if pe.docstatus != 0 or not (pe.remarks or "").startswith(SCAN_TAG):
-		frappe.throw(_("Ye payment confirm ke liye pending nahi."))
+	pe = _pending_doc(payment)
+	if pe.doctype == "Journal Entry":
+		pe.flags.ignore_permissions = True
+		pe.submit()
+		_notify_user(pe.owner, _("Owner ne discount confirm kar diya: {0}, Rs {1}").format(
+			pe.name, frappe.utils.fmt_money(pe.total_debit, precision=0)), "Journal Entry", pe.name)
+		return {"name": pe.name}
 	if _pe_mode(pe.paid_to, pe.paid_from, pe.payment_type) == "cash":
 		pe.posting_date = nowdate()  # cash is in the company's hands from today
 	pe.set_posting_time = 1
@@ -1250,12 +1320,14 @@ def reject_payment(payment, reason=None):
 	_check_role()
 	if not _is_owner():
 		frappe.throw(_("Sirf owner reject kar sakta hai."), frappe.PermissionError)
-	pe = frappe.get_doc("Payment Entry", payment)
-	if pe.docstatus != 0 or not (pe.remarks or "").startswith(SCAN_TAG):
-		frappe.throw(_("Ye payment pending nahi."))
-	creator, amount = pe.owner, pe.paid_amount
-	invoice = pe.references[0].reference_name if pe.references else None
-	frappe.delete_doc("Payment Entry", pe.name, ignore_permissions=True)
+	pe = _pending_doc(payment)
+	if pe.doctype == "Journal Entry":
+		creator, amount = pe.owner, pe.total_debit
+		invoice = next((a.reference_name for a in pe.accounts if a.reference_type == "Sales Invoice"), None)
+	else:
+		creator, amount = pe.owner, pe.paid_amount
+		invoice = pe.references[0].reference_name if pe.references else None
+	frappe.delete_doc(pe.doctype, pe.name, ignore_permissions=True)
 	_notify_user(creator, _("Owner ne payment reject ki: Rs {0}{1}{2}").format(frappe.utils.fmt_money(amount, precision=0),
 		(" (" + invoice + ")") if invoice else "", (" - " + reason) if reason else ""), "Sales Invoice", invoice)
 	return {"ok": True}
