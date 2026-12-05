@@ -625,6 +625,229 @@ def _project_due(project):
 	)
 
 
+# ---------------------------------------------------------------- sale history, bundle history, returns, sharing
+
+SI_PRINT_FORMAT = "Usman Trader Sales Invoice"
+
+
+def _psq(batch):
+	return flt(frappe.db.get_value("Batch", batch, "custom_piece_sqft")) if batch else 0
+
+
+def _row_pieces(row):
+	"""Pieces on an invoice row: the typed pieces, else worked out from the bundle's piece size."""
+	if flt(row.get("custom_pieces")):
+		return abs(flt(row.get("custom_pieces")))
+	psq = _psq(row.get("batch_no"))
+	return flt(abs(flt(row.get("stock_qty"))) / psq, 1) if psq else 0
+
+
+def _returned(invoice):
+	"""{original row name: (pieces returned, stock qty returned)} from submitted returns of `invoice`."""
+	out = {}
+	for r in frappe.db.sql(
+		"""select i.sales_invoice_item, i.custom_pieces, i.stock_qty, i.batch_no from `tabSales Invoice Item` i
+		join `tabSales Invoice` s on s.name = i.parent
+		where s.is_return = 1 and s.return_against = %s and s.docstatus = 1""",
+		(invoice,),
+		as_dict=True,
+	):
+		pcs, qty = out.get(r.sales_invoice_item, (0, 0))
+		out[r.sales_invoice_item] = (pcs + _row_pieces(r), qty + abs(flt(r.stock_qty)))
+	return out
+
+
+@frappe.whitelist()
+def sale_history(txt=None):
+	"""Recent veneer sales (invoices with bundle rows), newest first."""
+	_check_role()
+	txt = (txt or "").strip()
+	cond, args = "", []
+	if txt:
+		cond = "and (s.name like %s or s.customer like %s or s.customer_name like %s or i.batch_no like %s)"
+		args = [f"%{txt}%"] * 4
+	names = frappe.db.sql(
+		f"""select distinct s.name from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
+		where s.docstatus < 2 and s.is_return = 0 and ifnull(i.batch_no, '') != '' {cond}
+		order by s.posting_date desc, s.creation desc limit 30""",
+		args,
+	)
+	out = []
+	for (name,) in names:
+		si = frappe.get_doc("Sales Invoice", name)
+		back = _returned(name)
+		items = []
+		for r in si.items:
+			b = frappe.db.get_value("Batch", r.batch_no, ["custom_bundle_no", "custom_piece_sqft"], as_dict=True) if r.batch_no else None
+			pcs = _row_pieces(r)
+			items.append({
+				"row": r.name,
+				"item_code": r.item_code,
+				"wood": _wood(r.item_name or r.item_code),
+				"bundle_id": r.batch_no,
+				"bundle_no": (b or {}).get("custom_bundle_no"),
+				"pieces": pcs,
+				"returned": flt(back.get(r.name, (0, 0))[0], 1),
+				"qty": flt(r.qty, 3),
+				"uom": r.uom,
+				"rate": flt(r.rate),
+				"amount": flt(r.amount),
+				"can_return": bool(r.batch_no) and si.docstatus == 1,
+			})
+		out.append({
+			"name": si.name,
+			"date": str(si.posting_date),
+			"customer": si.customer,
+			"customer_name": si.customer_name,
+			"docstatus": si.docstatus,
+			"status": si.status,
+			"total": flt(si.rounded_total or si.grand_total),
+			"outstanding": flt(si.outstanding_amount),
+			"items": items,
+		})
+	return out
+
+
+@frappe.whitelist()
+def bundle_history(code):
+	_check_role()
+	bid = _bundle_id(code)
+	psq = _psq(bid)
+	pcs = lambda q: flt(abs(flt(q)) / psq, 1) if psq else 0  # noqa: E731
+	rows = []
+	for r in frappe.db.sql(
+		"""select p.posting_date, p.name, p.supplier, i.qty, i.stock_qty from `tabPurchase Receipt Item` i
+		join `tabPurchase Receipt` p on p.name = i.parent where i.batch_no = %s and p.docstatus = 1""", (bid,), as_dict=True):
+		rows.append({"date": str(r.posting_date), "type": "Purchase", "doc": r.name, "doctype": "Purchase Receipt", "party": r.supplier, "pieces": pcs(r.stock_qty), "sqft": flt(r.stock_qty, 3)})
+	for r in frappe.db.sql(
+		"""select s.posting_date, s.name, s.customer_name, s.docstatus, s.is_return, i.stock_qty, i.custom_pieces, i.batch_no
+		from `tabSales Invoice Item` i join `tabSales Invoice` s on s.name = i.parent
+		where i.batch_no = %s and s.docstatus < 2""", (bid,), as_dict=True):
+		rows.append({"date": str(r.posting_date), "type": "Return" if r.is_return else ("Sale" if r.docstatus else "Sale (Draft)"),
+			"doc": r.name, "doctype": "Sales Invoice", "party": r.customer_name,
+			"pieces": (1 if r.is_return else -1) * _row_pieces(r), "sqft": flt(r.stock_qty, 3)})
+	for r in frappe.db.sql(
+		"""select date(w.creation) as d, w.name, w.project, w.status, w.docstatus, b.pieces, b.sqft
+		from `tabWork Order Bundle` b join `tabWork Order` w on w.name = b.parent
+		where b.parenttype = 'Work Order' and b.bundle_id = %s and w.docstatus < 2""", (bid,), as_dict=True):
+		rows.append({"date": str(r.d), "type": "Project ({0})".format("Draft" if not r.docstatus else r.status),
+			"doc": r.name, "doctype": "Work Order", "party": r.project, "pieces": -flt(r.pieces), "sqft": -flt(r.sqft)})
+	rows.sort(key=lambda x: x["date"])
+	return {"bundle_id": bid, "rows": rows}
+
+
+@frappe.whitelist()
+def make_return(invoice, lines, refund=None):
+	"""Credit Note (Sales Return) for pieces coming back from a veneer sale; they go back into the same bundles.
+	lines = [{row: original invoice row, pieces}]. When the customer has already paid more than what is still
+	owed on the bill, `refund` must say what to do with the money: 'cash' (pay back from Cash) or 'credit'."""
+	_check_role()
+	if isinstance(lines, str):
+		lines = json.loads(lines or "[]")
+	want = {ln.get("row"): flt(ln.get("pieces")) for ln in lines or [] if flt(ln.get("pieces")) > 0}
+	if not want:
+		frappe.throw(_("Kitne pieces wapis aaye, likhein."))
+	si = frappe.get_doc("Sales Invoice", invoice)
+	if si.docstatus != 1 or si.is_return:
+		frappe.throw(_("Sirf submit hue bill ka return ho sakta hai. Draft bill ho to usi ko theek kar dein."))
+	back = _returned(si.name)
+	orig = {r.name: r for r in si.items}
+
+	from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_sales_return
+
+	ret = make_sales_return(si.name)
+	keep = []
+	amount = 0
+	for r in ret.items:
+		pcs = want.get(r.sales_invoice_item)
+		if not pcs:
+			continue
+		o = orig[r.sales_invoice_item]
+		sold_pcs, sold_qty = _row_pieces(o), abs(flt(o.stock_qty))
+		done_pcs, done_qty = back.get(o.name, (0, 0))
+		left_pcs, left_qty = flt(sold_pcs - done_pcs, 1), flt(sold_qty - done_qty, 3)
+		if pcs > left_pcs + 0.05:
+			frappe.throw(_("{0}: {1} pieces likhe, is bill se sirf {2} pieces wapis ho sakte hain.").format(
+				o.batch_no or o.item_code, frappe.format(pcs), frappe.format(left_pcs)))
+		stock_qty = left_qty if pcs >= left_pcs - 0.05 else flt(pcs * _psq(o.batch_no), 3)
+		cf = flt(o.conversion_factor) or 1
+		r.qty = -flt(stock_qty / cf, 3)
+		r.stock_qty = -stock_qty
+		r.custom_pieces = pcs
+		r.batch_no = o.batch_no
+		r.use_serial_batch_fields = 1
+		r.serial_and_batch_bundle = None
+		keep.append(r)
+		amount += abs(r.qty) * flt(o.rate)
+	if not keep:
+		frappe.throw(_("Kitne pieces wapis aaye, likhein."))
+	ret.set("items", keep)
+	# fixed charges (round off etc.) stay on the original bill
+	ret.set("taxes", [t for t in ret.get("taxes") or [] if t.charge_type != "Actual"])
+	ret.set("payment_schedule", [])
+	amount = flt(amount, 2)
+
+	self_outstanding = flt(si.outstanding_amount) < amount - 0.99
+	if self_outstanding and refund not in ("cash", "credit"):
+		return {"ask": True, "amount": amount, "outstanding": flt(si.outstanding_amount)}
+	if ret.meta.has_field("update_outstanding_for_self"):
+		ret.update_outstanding_for_self = 1 if self_outstanding else 0
+	ret.posting_date = nowdate()
+	ret.set_posting_time = 1
+	ret.remarks = "Veneer return against {0}".format(si.name)
+	ret.insert()
+	ret.submit()
+	out = {"doctype": "Sales Invoice", "name": ret.name, "amount": abs(flt(ret.rounded_total or ret.grand_total)),
+		"mode": ("bill" if not self_outstanding else refund)}
+
+	if self_outstanding and refund == "cash":
+		if not frappe.has_permission("Payment Entry", "create"):
+			out["cash_pending"] = True
+		else:
+			from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
+
+			pe = get_payment_entry("Sales Invoice", ret.name, bank_account="Cash - UTPL")
+			pe.mode_of_payment = "Cash"
+			pe.posting_date = nowdate()
+			pe.reference_no = ret.name
+			pe.reference_date = nowdate()
+			pe.remarks = "Cash wapis - veneer return {0} (bill {1})".format(ret.name, si.name)
+			pe.insert()
+			pe.submit()
+			out["payment"] = pe.name
+	return out
+
+
+def _wa_number(customer):
+	for v in (customer, frappe.db.get_value("Customer", customer, "mobile_no")):
+		try:
+			return "92" + _normalize_phone(v)[1:]
+		except Exception:
+			continue
+	return None
+
+
+@frappe.whitelist()
+def share_bill(invoice):
+	"""Public PDF link of the bill (works without login) and the customer's WhatsApp number."""
+	_check_role()
+	si = frappe.get_doc("Sales Invoice", invoice)
+	si.check_permission("read")
+	key = si.get_document_share_key()
+	from urllib.parse import urlencode
+
+	q = urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "key": key})
+	pdf = frappe.utils.get_url("/api/method/frappe.utils.print_format.download_pdf?" + q)
+	amount = flt(si.rounded_total or si.grand_total)
+	msg = "Assalam o Alaikum {0},\nUsman Trader - Bill {1}\nTotal: Rs {2}".format(
+		si.customer_name, si.name, frappe.utils.fmt_money(amount, precision=0))
+	if flt(si.outstanding_amount) > 0.99 and si.docstatus == 1:
+		msg += "\nBaqi: Rs {0}".format(frappe.utils.fmt_money(si.outstanding_amount, precision=0))
+	msg += "\nBill (PDF): " + pdf
+	return {"pdf": pdf, "wa": _wa_number(si.customer), "message": msg, "draft": si.docstatus == 0,
+		"print": "/printview?" + urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "trigger_print": 1})}
+
+
 # ---------------------------------------------------------------- print helper
 
 def qr_svg(text, scale=4):
