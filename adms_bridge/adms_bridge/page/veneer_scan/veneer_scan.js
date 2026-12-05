@@ -37,7 +37,8 @@ class VeneerScan {
 
 	render() {
 		const views = { home: "view_home", pick: "view_pick", scan: "view_scan", confirm: "view_confirm", done: "view_done",
-			complete: "view_complete", deliver: "view_deliver", history: "view_history", ret: "view_return" };
+			complete: "view_complete", deliver: "view_deliver", history: "view_history", ret: "view_return",
+			bill: "view_bill", pay: "view_pay" };
 		this.$root.empty();
 		this[views[this.view]]();
 		window.scrollTo(0, 0);
@@ -443,9 +444,11 @@ class VeneerScan {
 	view_history() {
 		this.$root.html(`
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Sale History")}</b></div>
+			<div class="vs-cash"></div>
 			<input type="search" class="form-control vs-search" placeholder="${__("Customer, phone, bill no. ya bundle ID")}">
 			<div class="vs-list"><div class="vs-muted">${__("Load ho raha hai...")}</div></div>`);
 		this.$root.find(".vs-back").on("click", () => { this.view = "home"; this.render(); });
+		this.load_cash();
 		const $s = this.$root.find(".vs-search");
 		let t = null;
 		$s.on("input", () => { clearTimeout(t); t = setTimeout(() => this.load_history($s.val()), 300); });
@@ -469,10 +472,17 @@ class VeneerScan {
 					${h.items.map((x) => `<div class="vs-hline">${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}
 						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
 					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
+					<div class="vs-muted"><small>${__("Sale")}: ${this.esc(h.sold_by)}</small></div>
+					${(h.payments || []).filter((x) => !x.hidden).map((x) => `<div class="vs-hline">${x.mode === "cash"
+						? `💵 ${__("Cash")} ${format_currency(x.amount)}${x.holder ? ` &middot; <b>${this.esc(x.holder)} ${__("ke paas")}</b>` : ""}`
+						: `🏦 ${__("Online")} ${format_currency(x.amount)} &middot; Ref ${this.esc(x.reference || "-")} &middot; ${this.esc(x.by)}`}
+						${x.discount ? ` &middot; ${__("Discount")} ${format_currency(x.discount)}` : ""}</div>`).join("")}
 					<div class="vs-btns" style="margin-top:8px">
 						<button class="btn btn-success btn-sm vs-wa" data-i="${i}">WhatsApp</button>
 						<button class="btn btn-default btn-sm vs-pdf" data-i="${i}">PDF Share</button>
 						<button class="btn btn-default btn-sm vs-print" data-i="${i}">Print</button>
+						${h.docstatus === 0 ? `<button class="btn btn-primary btn-sm vs-bill" data-i="${i}">${__("Rate & Submit")}</button>` : ""}
+						${h.docstatus === 1 && h.outstanding > 0.99 ? `<button class="btn btn-primary btn-sm vs-pay" data-i="${i}">${__("Payment")}</button>` : ""}
 						${h.items.some((x) => x.can_return && x.pieces - x.returned > 0.05) ? `<button class="btn btn-danger btn-sm vs-ret" data-i="${i}">${__("Return")}</button>` : ""}
 					</div></div>`;
 			}).join(""));
@@ -481,7 +491,121 @@ class VeneerScan {
 			$list.find(".vs-pdf").on("click", (e) => this.share(pick(e).name, "pdf"));
 			$list.find(".vs-print").on("click", (e) => this.share(pick(e).name, "print"));
 			$list.find(".vs-ret").on("click", (e) => { this.ret = { bill: pick(e), pcs: {} }; this.view = "ret"; this.render(); });
+			$list.find(".vs-bill").on("click", (e) => { this.bill = pick(e); this.view = "bill"; this.render(); });
+			$list.find(".vs-pay").on("click", (e) => { this.bill = pick(e); this.view = "pay"; this.render(); });
 		});
+	}
+
+	load_cash() {
+		frappe.call({ method: VS_API + "cash_in_hand" }).then((r) => {
+			const m = r.message || {};
+			const rows = (m.rows || []).filter((x) => Math.abs(flt(x.balance)) > 0.99 || !m.owner);
+			if (!rows.length) return;
+			this.$root.find(".vs-cash").html(`<div class="vs-card">${rows.map((x, i) => `<div class="vs-hline">💵 ${m.owner
+				? `<b>${this.esc(x.who)}</b> ${__("ke paas cash")}: <b>${format_currency(x.balance)}</b>
+					${x.balance > 0.99 ? ` <button class="btn btn-xs btn-default vs-handover" data-i="${i}">${__("Jama karwaya")}</button>` : ""}`
+				: `${__("Aap ke paas cash")}: <b>${format_currency(x.balance)}</b>`}</div>`).join("")}</div>`);
+			this.$root.find(".vs-handover").on("click", (e) => {
+				const x = rows[cint($(e.currentTarget).attr("data-i"))];
+				frappe.prompt({ fieldtype: "Currency", fieldname: "amount", label: __("Kitna cash mila?"), default: x.balance, reqd: 1 },
+					(v) => frappe.call({ method: VS_API + "cash_handover", args: { account: x.account, amount: v.amount }, freeze: true })
+						.then((rr) => { if (rr.message) { frappe.show_alert({ message: __("Cash jama ho gaya ({0})", [rr.message.name]), indicator: "green" }, 5); this.render(); } }),
+					__("{0} se cash jama", [x.who]), __("Jama karein"));
+			});
+		});
+	}
+
+	view_bill() {
+		const h = this.bill;
+		const total = () => h.items.reduce((a, x) => a + flt(x.qty) * flt(this.$root.find(`.vs-rate[data-r="${x.row}"]`).val() || x.rate), 0);
+		this.$root.html(`
+			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Rate lagayein & Submit")}</b></div>
+			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div><div>${this.esc(h.name)} &middot; Draft</div></div>
+			${h.items.map((x) => `<div class="vs-card">
+				<div>${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}</div>
+				<div class="vs-muted">${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}</div>
+				<div class="vs-wrow"><span>${__("Rate")} / ${this.esc(x.uom)}:</span>
+					<input class="form-control vs-rate" data-r="${this.esc(x.row)}" inputmode="decimal" value="${flt(x.rate) || ""}" style="width:100px">
+					<span class="vs-amt" data-r="${this.esc(x.row)}">${format_currency(flt(x.qty) * flt(x.rate))}</span></div></div>`).join("")}
+			<div class="vs-total">${__("Total")}: <span class="vs-btot">${format_currency(total())}</span></div>
+			<button class="btn vs-big vs-blue vs-sub-go">${__("Submit")}<small>${__("Bill final ho jayega")}</small></button>`);
+		this.$root.find(".vs-back").on("click", () => { this.view = "history"; this.render(); });
+		this.$root.find(".vs-rate").on("input", (e) => {
+			const row = $(e.currentTarget).attr("data-r");
+			const x = h.items.find((y) => y.row === row);
+			this.$root.find(`.vs-amt[data-r="${row}"]`).text(format_currency(flt(x.qty) * flt($(e.currentTarget).val())));
+			this.$root.find(".vs-btot").text(format_currency(total()));
+		});
+		this.$root.find(".vs-sub-go").on("click", () => {
+			const rates = {};
+			let bad = false;
+			this.$root.find(".vs-rate").each((_, el) => { const v = flt($(el).val()); if (v <= 0) bad = true; rates[$(el).attr("data-r")] = v; });
+			if (bad) { frappe.msgprint(__("Har line ka rate likhein.")); return; }
+			frappe.confirm(__("Bill {0} submit hoga: {1}. Pakka?", [h.name, format_currency(total())]), () =>
+				frappe.call({ method: VS_API + "submit_bill", args: { invoice: h.name, rates: JSON.stringify(rates) }, freeze: true }).then((r) => {
+					if (!r.message) return;
+					frappe.show_alert({ message: __("Bill submit ho gaya"), indicator: "green" }, 5);
+					this.bill = Object.assign({}, h, { docstatus: 1, outstanding: r.message.total, total: r.message.total });
+					frappe.confirm(__("Abhi payment bhi leni hai?"), () => { this.view = "pay"; this.render(); }, () => { this.view = "history"; this.render(); });
+				}));
+		});
+	}
+
+	view_pay() {
+		const h = this.bill;
+		this.pay_mode = this.pay_mode || "cash";
+		this.$root.html(`
+			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Payment")}</b></div>
+			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div>
+				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(h.outstanding)}</b></div></div>
+			<div class="vs-btns" style="margin:10px 0">
+				<button class="btn ${this.pay_mode === "cash" ? "btn-primary" : "btn-default"} vs-pm" data-m="cash" style="flex:1">💵 ${__("Cash")}</button>
+				<button class="btn ${this.pay_mode === "online" ? "btn-primary" : "btn-default"} vs-pm" data-m="online" style="flex:1">🏦 ${__("Online Transfer")}</button></div>
+			<label>${__("Amount")}</label><input class="form-control vs-pamt" inputmode="decimal" value="${flt(h.outstanding)}">
+			<label style="margin-top:8px">${__("Discount (agar diya)")}</label><input class="form-control vs-pdis" inputmode="decimal" placeholder="0">
+			${this.pay_mode === "online" ? `<label style="margin-top:8px">${__("Reference / Transaction ID")} *</label><input class="form-control vs-pref">` : ""}
+			<label style="margin-top:8px">${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
+			<div class="vs-muted" style="margin-top:6px">${this.pay_mode === "cash" ? __("Cash aap ke apne khate mein jayega, jab tak owner ko jama na karwayein.") : __("Paise company ke bank account mein darj honge.")}</div>
+			<div class="vs-total vs-pcalc"></div>
+			<button class="btn vs-big vs-blue vs-pgo">${__("Confirm: Payment")}</button>`);
+		const calc = () => {
+			const a = flt(this.$root.find(".vs-pamt").val()), dsc = flt(this.$root.find(".vs-pdis").val());
+			const left = flt(h.outstanding) - a - dsc;
+			this.$root.find(".vs-pcalc").html(`${__("Is ke baad baqi")}: ${format_currency(left)}`);
+		};
+		this.$root.find(".vs-pamt, .vs-pdis").on("input", calc);
+		calc();
+		this.$root.find(".vs-back").on("click", () => { this.view = "history"; this.render(); });
+		this.$root.find(".vs-pm").on("click", (e) => { this.pay_mode = $(e.currentTarget).attr("data-m"); this.render(); });
+		this.$root.find(".vs-pgo").on("click", () => {
+			const amount = flt(this.$root.find(".vs-pamt").val()), discount = flt(this.$root.find(".vs-pdis").val());
+			const reference = (this.$root.find(".vs-pref").val() || "").trim();
+			const file = (this.$root.find(".vs-pimg")[0].files || [])[0];
+			if (amount + discount <= 0) { frappe.msgprint(__("Amount likhein.")); return; }
+			if (this.pay_mode === "online" && !reference) { frappe.msgprint(__("Online payment ka Reference / Transaction ID likhna zaroori hai.")); return; }
+			const msg = `${this.pay_mode === "cash" ? __("Cash") : __("Online")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}`;
+			frappe.confirm(msg, () => frappe.call({ method: VS_API + "record_payment", freeze: true,
+				args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference } }).then(async (r) => {
+				if (!r.message) return;
+				if (file) await this.attach(file, "Payment Entry", r.message.name);
+				frappe.msgprint({ title: __("Payment darj ho gayi"), indicator: "green",
+					message: `${this.esc(r.message.name)}<br>${__("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
+				this.pay_mode = null;
+				this.view = "history";
+				this.render();
+			}));
+		});
+	}
+
+	attach(file, doctype, docname) {
+		const fd = new FormData();
+		fd.append("file", file, file.name);
+		fd.append("doctype", doctype);
+		fd.append("docname", docname);
+		fd.append("is_private", 1);
+		return fetch("/api/method/upload_file", { method: "POST", body: fd, headers: { "X-Frappe-CSRF-Token": frappe.csrf_token } })
+			.then((r) => { if (!r.ok) frappe.show_alert({ message: __("Picture upload nahi hui"), indicator: "red" }, 6); })
+			.catch(() => frappe.show_alert({ message: __("Picture upload nahi hui"), indicator: "red" }, 6));
 	}
 
 	share(invoice, how) {

@@ -754,6 +754,8 @@ def sale_history(txt=None):
 			"total": flt(si.rounded_total or si.grand_total),
 			"outstanding": flt(si.outstanding_amount),
 			"project_sale": project_sale,
+			"sold_by": _user_label(si.owner),
+			"payments": _payments(si.name) if si.docstatus == 1 else [],
 			"items": items,
 		})
 	return out
@@ -901,6 +903,187 @@ def share_bill(invoice):
 	msg += "\nBill (PDF): " + pdf
 	return {"pdf": pdf, "wa": _wa_number(si.customer), "message": msg, "draft": si.docstatus == 0,
 		"print": "/printview?" + urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "trigger_print": 1})}
+
+
+# ---------------------------------------------------------------- rates, submit, payments, cash in hand
+
+MAIN_CASH = "Cash - UTPL"
+BANK_ACCOUNT = "3440301000003202 - AUM Trading - UTPL"
+DISCOUNT_ACCOUNT = "Discount Account - UTPL"
+
+
+def _is_owner():
+	return "System Manager" in frappe.get_roles()
+
+
+def _user_label(user):
+	return frappe.utils.get_fullname(user) or user
+
+
+def _company():
+	return frappe.db.get_value("Account", MAIN_CASH, "company")
+
+
+def _cash_account(user=None, create=True):
+	"""The cash-in-hand account of a user, e.g. "Cash - Fawad - UTPL" (under the same group as main Cash)."""
+	user = user or frappe.session.user
+	first = (frappe.db.get_value("User", user, "first_name") or user.split("@")[0]).split()[0].strip().title()
+	abbr = frappe.db.get_value("Company", _company(), "abbr")
+	name = "Cash - {0} - {1}".format(first, abbr)
+	if frappe.db.exists("Account", name) or not create:
+		return name if frappe.db.exists("Account", name) else None
+	parent = frappe.db.get_value("Account", MAIN_CASH, "parent_account")
+	acc = frappe.get_doc({"doctype": "Account", "account_name": "Cash - " + first, "parent_account": parent,
+		"company": _company(), "account_type": "Cash", "root_type": "Asset", "is_group": 0})
+	acc.insert(ignore_permissions=True)
+	return acc.name
+
+
+def _balance(account):
+	return flt(frappe.db.sql(
+		"select sum(debit) - sum(credit) from `tabGL Entry` where account = %s and is_cancelled = 0", (account,))[0][0])
+
+
+def _notify_owners(subject, doctype, name):
+	owners = frappe.get_all("Has Role", filters={"role": "System Manager", "parenttype": "User"}, pluck="parent")
+	for u in set(owners):
+		if u in ("Administrator", "Guest", frappe.session.user) or not frappe.db.get_value("User", u, "enabled"):
+			continue
+		frappe.get_doc({"doctype": "Notification Log", "for_user": u, "type": "Alert", "subject": subject,
+			"document_type": doctype, "document_name": name}).insert(ignore_permissions=True)
+
+
+def _payments(invoice):
+	"""Payments against a bill. Online details are only for the owner."""
+	owner = _is_owner()
+	rows = frappe.db.sql(
+		"""select p.name, p.posting_date, p.paid_to, p.paid_amount, p.reference_no, p.owner, r.allocated_amount,
+			(select sum(d.amount) from `tabPayment Entry Deduction` d where d.parent = p.name) as discount
+		from `tabPayment Entry Reference` r join `tabPayment Entry` p on p.name = r.parent
+		where r.reference_doctype = 'Sales Invoice' and r.reference_name = %s and p.docstatus = 1
+		order by p.posting_date""", (invoice,), as_dict=True)
+	out = []
+	for r in rows:
+		online = frappe.db.get_value("Account", r.paid_to, "account_type") == "Bank"
+		if online and not owner:
+			out.append({"mode": "online", "hidden": True})
+			continue
+		holder = None
+		if not online:
+			holder = r.paid_to.replace("Cash - ", "").rsplit(" - ", 1)[0] if r.paid_to != MAIN_CASH else None
+		out.append({"name": r.name, "date": str(r.posting_date), "mode": "online" if online else "cash",
+			"amount": flt(r.paid_amount), "discount": flt(r.discount), "reference": r.reference_no if online else None,
+			"by": _user_label(r.owner), "holder": holder})
+	return out
+
+
+@frappe.whitelist()
+def submit_bill(invoice, rates):
+	"""Set the rates of a draft veneer bill (from Veneer Scan) and submit it."""
+	_check_role()
+	if isinstance(rates, str):
+		rates = json.loads(rates or "{}")
+	si = frappe.get_doc("Sales Invoice", invoice)
+	if si.docstatus != 0:
+		frappe.throw(_("Ye bill pehle hi submit ho chuka hai."))
+	for r in si.items:
+		if r.name in rates:
+			r.rate = flt(rates[r.name])
+			r.price_list_rate = 0
+			r.discount_percentage = 0
+			r.discount_amount = 0
+		if flt(r.rate) <= 0:
+			frappe.throw(_("Har line ka rate likhein ({0}).").format(r.item_code))
+	si.set_posting_time = 1
+	si.flags.ignore_permissions = True
+	si.save()
+	si.submit()
+	if not _is_owner():
+		_notify_owners(_("{0} ne veneer bill submit kiya: {1} ({2}), Rs {3}").format(
+			_user_label(frappe.session.user), si.name, si.customer_name, frappe.utils.fmt_money(si.rounded_total or si.grand_total, precision=0)),
+			"Sales Invoice", si.name)
+	return {"name": si.name, "total": flt(si.rounded_total or si.grand_total)}
+
+
+@frappe.whitelist()
+def record_payment(invoice, mode, amount, discount=0, reference=None):
+	"""Payment against a submitted veneer bill. Cash goes to the receiving user's own cash account (it stays
+	with them until handed over); online goes to the company bank account and needs the transaction ID."""
+	_check_role()
+	amount, discount = flt(amount), flt(discount)
+	si = frappe.get_doc("Sales Invoice", invoice)
+	if si.docstatus != 1:
+		frappe.throw(_("Pehle bill submit karein."))
+	due = flt(si.outstanding_amount)
+	if amount <= 0 and discount <= 0:
+		frappe.throw(_("Amount likhein."))
+	if amount + discount > due + 0.99:
+		frappe.throw(_("Amount + discount ({0}) bill ke baqi ({1}) se zyada hai.").format(amount + discount, due))
+	if mode == "online":
+		reference = (reference or "").strip()
+		if not reference:
+			frappe.throw(_("Online payment ka Reference / Transaction ID likhna zaroori hai."))
+		paid_to = BANK_ACCOUNT
+		mop = "Wire Transfer" if frappe.db.exists("Mode of Payment", "Wire Transfer") else None
+	elif mode == "cash":
+		paid_to = _cash_account()
+		mop = "Cash"
+	else:
+		frappe.throw(_("Cash ya Online chunein."))
+	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+	pe = frappe.get_doc({
+		"doctype": "Payment Entry", "payment_type": "Receive", "company": si.company, "posting_date": nowdate(),
+		"mode_of_payment": mop, "party_type": "Customer", "party": si.customer,
+		"paid_from": si.debit_to, "paid_to": paid_to, "paid_amount": amount, "received_amount": amount,
+		"reference_no": reference or None, "reference_date": nowdate() if reference else None, "cost_center": cc,
+		"remarks": "{0} payment for {1} ({2}) - received by {3}".format(mode.title(), si.name, si.customer_name,
+			_user_label(frappe.session.user)),
+		"references": [{"reference_doctype": "Sales Invoice", "reference_name": si.name,
+			"allocated_amount": flt(amount + discount, 2)}],
+		"deductions": [{"account": DISCOUNT_ACCOUNT, "cost_center": cc, "amount": discount, "description": "Discount"}] if discount else [],
+	})
+	pe.flags.ignore_permissions = True
+	pe.insert()
+	pe.submit()
+	if not _is_owner():
+		_notify_owners(_("{0} ne {1} payment li: {2} Rs {3}").format(_user_label(frappe.session.user),
+			"Cash" if mode == "cash" else "Online", si.name, frappe.utils.fmt_money(amount, precision=0)), "Payment Entry", pe.name)
+	return {"name": pe.name, "outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
+
+
+@frappe.whitelist()
+def cash_in_hand():
+	"""Owner: cash lying with each person. Others: only their own."""
+	_check_role()
+	parent = frappe.db.get_value("Account", MAIN_CASH, "parent_account")
+	accounts = frappe.get_all("Account", filters={"parent_account": parent, "name": ["like", "Cash - %"],
+		"account_type": "Cash", "is_group": 0}, pluck="name")
+	mine = _cash_account(create=False)
+	out = []
+	for a in accounts:
+		if a == MAIN_CASH or (not _is_owner() and a != mine):
+			continue
+		out.append({"account": a, "who": a.replace("Cash - ", "").rsplit(" - ", 1)[0], "balance": _balance(a)})
+	return {"owner": _is_owner(), "rows": out}
+
+
+@frappe.whitelist()
+def cash_handover(account, amount):
+	"""Owner only: cash received from a person moves from their cash account into main Cash."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Sirf owner cash jama kar sakta hai."), frappe.PermissionError)
+	amount = flt(amount)
+	if amount <= 0 or amount > _balance(account) + 0.99:
+		frappe.throw(_("Amount sahi likhein (is ke paas {0} hain).").format(_balance(account)))
+	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+	je = frappe.get_doc({"doctype": "Journal Entry", "voucher_type": "Cash Entry", "company": _company(), "posting_date": nowdate(),
+		"user_remark": "Cash jama: {0} se Rs {1}".format(account, amount),
+		"accounts": [{"account": MAIN_CASH, "debit_in_account_currency": amount, "cost_center": cc},
+			{"account": account, "credit_in_account_currency": amount, "cost_center": cc}]})
+	je.insert()
+	je.submit()
+	return {"name": je.name, "left": _balance(account)}
 
 
 # ---------------------------------------------------------------- print helper
