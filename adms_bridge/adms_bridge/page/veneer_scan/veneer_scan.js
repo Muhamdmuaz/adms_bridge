@@ -481,8 +481,8 @@ class VeneerScan {
 						&middot; ${this.esc(x.by)}
 						${x.pending ? ` &middot; <span class="vs-warn-txt">${__("owner confirm ka intezar")}</span>` : ""}</div>`).join("")}
 					<div class="vs-btns" style="margin-top:8px">
-						<button class="btn btn-success btn-sm vs-pdf" data-i="${i}">WhatsApp PDF</button>
-						<button class="btn btn-default btn-sm vs-wa" data-i="${i}">${__("Link bhejein")}</button>
+						<button class="btn btn-success btn-sm vs-wa" data-i="${i}">WhatsApp</button>
+						<button class="btn btn-default btn-sm vs-pdf" data-i="${i}">PDF Share</button>
 						<button class="btn btn-default btn-sm vs-print" data-i="${i}">Print</button>
 						${h.docstatus === 0 ? `<button class="btn btn-primary btn-sm vs-bill" data-i="${i}">${__("Rate & Submit")}</button>` : ""}
 						${h.docstatus === 1 && h.outstanding > 0.99 ? `<button class="btn btn-primary btn-sm vs-pay" data-i="${i}">${__("Payment")}</button>` : ""}
@@ -692,36 +692,24 @@ class VeneerScan {
 			const m = r.message;
 			if (!m) return;
 			const go = async () => {
-				if (how === "print") { if (!window.open(m.print, "_blank")) window.location.href = m.print; return; }
-				const wa_link = `https://wa.me/${m.wa || ""}?text=${encodeURIComponent(m.message)}`;
-				if (how === "wa") { if (!window.open(wa_link, "_blank")) window.location.href = wa_link; return; }
-				// PDF as a file: load it first, then share it from a fresh tap (phones only share on a tap)
-				let file = null;
+				if (how === "print") { window.open(m.print, "_blank"); return; }
+				if (how === "wa") {
+					if (!m.wa) frappe.show_alert({ message: __("Customer ka phone number nahi mila, WhatsApp mein khud chunein."), indicator: "orange" }, 6);
+					const wa = `https://wa.me/${m.wa || ""}?text=${encodeURIComponent(m.message)}`;
+					if (!window.open(wa, "_blank")) window.location.href = wa;
+					return;
+				}
 				try {
-					frappe.show_alert({ message: __("PDF tayyar ho raha hai..."), indicator: "blue" }, 3);
 					const blob = await (await fetch(m.pdf)).blob();
-					file = new File([blob], `${invoice}.pdf`, { type: "application/pdf" });
-				} catch (e) { file = null; }
-				const can = file && navigator.canShare && navigator.canShare({ files: [file] });
-				const phone = m.wa ? "0" + m.wa.slice(2) : "";
-				const d = new frappe.ui.Dialog({ title: __("Bill WhatsApp par bhejein"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
-				d.fields_dict.h.$wrapper.html(`
-					<div style="font-size:15px;margin-bottom:8px">${__("Customer")}: <b>${this.esc(phone || __("number nahi mila"))}</b></div>
-					${can ? `<button class="btn btn-success vs-sh" style="width:100%;margin-bottom:6px">📄 ${__("PDF bhejein")}</button>
-						<div class="vs-muted" style="margin-bottom:10px">${__("WhatsApp chunein, phir search mein number paste karein (number copy ho chuka hoga).")}</div>`
-						: `<div class="vs-muted" style="margin-bottom:10px">${__("Is phone/app mein file share nahi ho sakti. Link wala button istemal karein.")}</div>`}
-					<button class="btn btn-default vs-lnk" style="width:100%">🔗 ${__("Seedha is number par bill ka link bhejein")}</button>`);
-				d.$wrapper.find(".vs-sh").on("click", async () => {
-					try { if (phone && navigator.clipboard) await navigator.clipboard.writeText(phone); } catch (e) { /* ignore */ }
-					try {
+					const file = new File([blob], `${invoice}.pdf`, { type: "application/pdf" });
+					if (navigator.canShare && navigator.canShare({ files: [file] })) {
 						await navigator.share({ files: [file], title: invoice, text: m.message.split("\nBill (PDF)")[0] });
-						d.hide();
-					} catch (err) {
-						if (!err || err.name !== "AbortError") frappe.show_alert({ message: __("Share nahi hua, link wala button try karein."), indicator: "red" }, 5);
+						return;
 					}
-				});
-				d.$wrapper.find(".vs-lnk").on("click", () => { d.hide(); if (!window.open(wa_link, "_blank")) window.location.href = wa_link; });
-				d.show();
+				} catch (err) {
+					if (err && err.name === "AbortError") return;
+				}
+				if (!window.open(m.pdf, "_blank")) window.location.href = m.pdf;
 			};
 			if (m.draft) frappe.confirm(__("Ye bill abhi Draft hai (rate/amount final nahi). Phir bhi bhejein?"), go);
 			else go();
