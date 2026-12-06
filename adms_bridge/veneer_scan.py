@@ -713,8 +713,9 @@ def sale_history(txt=None):
 	txt = (txt or "").strip()
 	cond, args = "", []
 	if txt:
-		cond = "and (s.name like %s or s.customer like %s or s.customer_name like %s or i.batch_no like %s)"
-		args = [f"%{txt}%"] * 4
+		cond = """and (s.name like %s or s.customer like %s or s.customer_name like %s or i.batch_no like %s
+			or s.name in (select r.return_against from `tabSales Invoice` r where r.is_return = 1 and r.name like %s))"""
+		args = [f"%{txt}%"] * 5
 	owner = _is_owner()
 	names = frappe.db.sql(
 		f"""select distinct s.name from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
@@ -726,6 +727,12 @@ def sale_history(txt=None):
 	for (name,) in names:
 		si = frappe.get_doc("Sales Invoice", name)
 		back = _returned(name)
+		returns = []
+		for c in frappe.get_all("Sales Invoice", filters={"is_return": 1, "return_against": name, "docstatus": 1},
+				fields=["name", "posting_date", "grand_total", "rounded_total"], order_by="posting_date asc, creation asc"):
+			pcs = sum(_row_pieces(it) for it in frappe.get_all("Sales Invoice Item", filters={"parent": c.name, "parenttype": "Sales Invoice"},
+				fields=["custom_pieces", "stock_qty", "batch_no"]))
+			returns.append({"name": c.name, "date": str(c.posting_date), "amount": abs(flt(c.rounded_total or c.grand_total)), "pieces": abs(flt(pcs, 1))})
 		project_sale = _is_project_sale(si)
 		items = []
 		for r in si.items:
@@ -759,6 +766,8 @@ def sale_history(txt=None):
 			"outstanding": flt(si.outstanding_amount),
 			"pending_amount": _pending_total(si.name) if si.docstatus == 1 else 0,
 			"return_pending": frappe.get_all("Sales Invoice", filters={"is_return": 1, "return_against": si.name, "docstatus": 0}, pluck="name"),
+			"returns": returns,
+			"full_return": bool(returns) and sum(x["amount"] for x in returns) >= flt(si.rounded_total or si.grand_total) - 0.99,
 			"project_sale": project_sale,
 			"sold_by": _user_label(si.owner),
 			"payments": _payments(si.name) if si.docstatus == 1 else [],

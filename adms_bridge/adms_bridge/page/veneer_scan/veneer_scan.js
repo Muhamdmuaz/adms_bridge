@@ -466,9 +466,15 @@ class VeneerScan {
 					: h.outstanding > 0.99 ? `<span class="indicator-pill red">${__("Baqi")} ${format_currency(h.outstanding)}</span>`
 					: h.outstanding < -0.99 ? `<span class="indicator-pill blue">${__("Credit")} ${format_currency(-h.outstanding)}</span>`
 					: `<span class="indicator-pill green">${__("Paid")}</span>`;
-				return `<div class="vs-card">
+				const rets = h.returns || [];
+				const ret_badge = !rets.length ? "" : h.full_return
+					? `<span class="indicator-pill red vs-retpill">↩️ ${__("RETURN")}</span>`
+					: `<span class="indicator-pill orange vs-retpill">↩️ ${__("Partial Return")}</span>`;
+				return `<div class="vs-card${rets.length ? " vs-card-ret" : ""}">
 					<div class="vs-card-head"><b>${this.esc(h.customer_name)}</b> <span class="vs-muted">${this.esc(h.customer)}</span></div>
-					<div class="vs-muted">${this.esc(h.name)} &middot; ${frappe.datetime.str_to_user(h.date)} &middot; <b>${format_currency(h.total)}</b> ${badge}</div>
+					<div class="vs-muted">${this.esc(h.name)} &middot; ${frappe.datetime.str_to_user(h.date)} &middot; <b>${format_currency(h.total)}</b> ${h.full_return ? "" : badge} ${ret_badge}</div>
+					${rets.map((x) => `<div class="vs-retline">↩️ ${__("Return")}: <a href="/app/sales-invoice/${encodeURIComponent(x.name)}">${this.esc(x.name)}</a>
+						&middot; ${frappe.datetime.str_to_user(x.date)} &middot; ${this.num(x.pieces)} pcs &middot; <b>${format_currency(x.amount)}</b></div>`).join("")}
 					${h.items.map((x) => `<div class="vs-hline">${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}
 						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
 					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
@@ -980,6 +986,9 @@ class VeneerScan {
 			.vs-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 			.vs-hline { font-size: 13px; margin-top: 3px; }
 			.vs-pend { border-color: #f0ad4e; }
+			.vs-card-ret { border-left: 5px solid #e03636; }
+			.vs-retpill { font-weight: 700; }
+			.vs-retline { color: #c0392b; font-size: 13px; font-weight: 600; margin: 3px 0; }
 			.vs-prow { border-top: 1px dashed var(--border-color); margin-top: 6px; padding-top: 6px; }
 			.vs-newcust { width: 100%; margin-bottom: 8px; font-weight: 600; }
 			.vs-wrow { display: flex; align-items: center; gap: 4px; margin: 6px 0; }
