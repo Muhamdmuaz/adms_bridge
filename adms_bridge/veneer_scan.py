@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.26): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.27): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -572,13 +572,14 @@ def _wood(item_name):
 
 
 @frappe.whitelist()
-def save(purpose, lines, customer=None, so_item=None):
-	"""purpose 'project' (with so_item = Sales Order Item name) or 'sale' (with customer)."""
+def save(purpose, lines, customer=None, so_item=None, waste=None):
+	"""purpose 'project' (with so_item = Sales Order Item name) or 'sale' (with customer). A project can also take
+	veneer from the waste stock: waste = [{sqft, wood}]."""
 	_check_role()
 	if purpose == "sale":
 		return _save_sale(customer, lines)
 	if purpose == "project":
-		return _save_project(so_item, lines)
+		return _save_project(so_item, lines, waste)
 	frappe.throw(_("Purpose galat hai."))
 
 
@@ -629,7 +630,57 @@ def _save_sale(customer, lines):
 	return {"doctype": "Sales Invoice", "name": si.name, "lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft")) for p in picks]}
 
 
-def _save_project(so_item, lines):
+def _waste_available():
+	"""Waste-Veneer in the Veneer Department not yet taken by an open Work Order."""
+	stock = flt(frappe.db.get_value("Bin", {"item_code": WASTE_ITEM, "warehouse": WASTE_WAREHOUSE}, "actual_qty"))
+	held = flt(frappe.db.sql(
+		"""select sum(b.sqft) from `tabWork Order Bundle` b join `tabWork Order` w on w.name = b.parent and b.parenttype = 'Work Order'
+		where b.item_code = %s and (w.docstatus = 0 or (w.docstatus = 1 and w.status = 'Not Started'))""", (WASTE_ITEM,))[0][0])
+	return flt(stock - held, 3)
+
+
+def _waste_rows(waste):
+	if isinstance(waste, str):
+		waste = json.loads(waste or "[]")
+	rows = []
+	for w in waste or []:
+		sq = flt(w.get("sqft"), 3)
+		if sq > 0:
+			rows.append(frappe._dict(sqft=sq, wood=(w.get("wood") or "").strip()[:60]))
+	need = sum(r.sqft for r in rows)
+	if rows and need > _waste_available() + 0.01:
+		frappe.throw(_("Waste stock mein sirf {0} sqft hai (jo kisi aur kaam ke liye nahi rakha). {1} sqft likha.").format(
+			frappe.format(_waste_available()), frappe.format(need)))
+	return rows
+
+
+def _set_required(wo):
+	"""Required items of a veneer Work Order = what its bundle rows hold (the service BOM lists the service itself
+	as raw material: that placeholder row is dropped)."""
+	totals, first_wh = {}, {}
+	for b in wo.custom_bundles:
+		totals[b.item_code] = flt(totals.get(b.item_code, 0) + flt(b.sqft), 3)
+		first_wh.setdefault(b.item_code, b.warehouse)
+	def keep(r):
+		if r.item_code == wo.production_item:
+			return False
+		# veneer rows come only from the bundle rows; anything else on the BOM stays as it is
+		veneer = r.item_code == WASTE_ITEM or frappe.get_cached_value("Item", r.item_code, "has_batch_no")
+		return r.item_code in totals or not veneer
+	wo.set("required_items", [r for r in wo.required_items if keep(r)])
+	for item_code, qty in totals.items():
+		r = next((x for x in wo.required_items if x.item_code == item_code), None)
+		if r:
+			r.required_qty = qty
+			r.source_warehouse = first_wh.get(item_code) or r.source_warehouse
+		else:
+			it = frappe.db.get_value("Item", item_code, ["item_name", "stock_uom", "description"], as_dict=True)
+			wo.append("required_items", {"item_code": item_code, "item_name": it.item_name, "description": it.description,
+				"stock_uom": it.stock_uom, "required_qty": qty, "source_warehouse": first_wh.get(item_code),
+				"include_item_in_manufacturing": 1})
+
+
+def _save_project(so_item, lines, waste=None):
 	so_name = frappe.db.get_value("Sales Order Item", so_item, "parent") if so_item else None
 	if not so_name:
 		frappe.throw(_("Project ki line chunein."))
@@ -645,7 +696,9 @@ def _save_project(so_item, lines):
 				_("Is line ka Work Order {0} submit ho chuka hai. Scan se us mein bundle nahi jor sakte.").format(done)
 			)
 	# pieces already on this Work Order stay counted as reserved: new pieces come on top of them
-	picks = _clean_lines(lines)
+	raw = json.loads(lines) if isinstance(lines, str) else (lines or [])
+	wrows = _waste_rows(waste)
+	picks = _clean_lines(raw) if raw or not wrows else []
 
 	if not wo_name:
 		from erpnext.selling.doctype.sales_order.sales_order import get_work_order_items, make_work_orders
@@ -680,35 +733,17 @@ def _save_project(so_item, lines):
 					"warehouse": p.warehouse,
 				},
 			)
-	totals = {}
-	first_wh = {}
-	for b in wo.custom_bundles:
-		totals[b.item_code] = flt(totals.get(b.item_code, 0) + flt(b.sqft), 3)
-		first_wh.setdefault(b.item_code, b.warehouse)
-	for item_code, qty in totals.items():
-		r = next((x for x in wo.required_items if x.item_code == item_code), None)
-		if r:
-			r.required_qty = qty
-		else:
-			it = frappe.db.get_value("Item", item_code, ["item_name", "stock_uom", "description"], as_dict=True)
-			wo.append(
-				"required_items",
-				{
-					"item_code": item_code,
-					"item_name": it.item_name,
-					"description": it.description,
-					"stock_uom": it.stock_uom,
-					"required_qty": qty,
-					"source_warehouse": first_wh.get(item_code),
-					"include_item_in_manufacturing": 1,
-				},
-			)
+	for w in wrows:
+		wo.append("custom_bundles", {"item_code": WASTE_ITEM, "bundle_id": None, "bundle_no": "Waste",
+			"size": (w.wood or "Waste")[:140], "pieces": 0, "sqft": w.sqft, "warehouse": WASTE_WAREHOUSE})
+	_set_required(wo)
 	wo.save()
 	return {
 		"doctype": "Work Order",
 		"name": wo.name,
 		"project": so.project,
 		"lines": [(p.bundle_id, p.pieces, p.sqft) for p in picks],
+		"waste_sqft": sum(w.sqft for w in wrows),
 	}
 
 
@@ -773,26 +808,34 @@ def _parse_inch(v):
 	return flt(txt)
 
 
-@frappe.whitelist()
-def complete_job(work_order, waste=None):
-	"""Submit the Work Order, transfer its bundles and finish it. `waste` = [{item_code, bundle_id, L, W, pieces}]
-	comes back into stock as Waste-Veneer (SQFT) in the Veneer Department, valued at the bundles' average rate."""
-	_check_role()
+def _waste_back(waste):
+	"""Waste coming back after a job: [{item_code, bundle_id, L, W, pieces}] -> rows with sqft."""
 	if isinstance(waste, str):
 		waste = json.loads(waste or "[]")
-	wo = frappe.get_doc("Work Order", work_order)
-	if wo.docstatus == 2 or wo.status in ("Completed", "Stopped", "Closed", "Cancelled"):
-		frappe.throw(_("Work Order {0} pehle hi {1} hai.").format(wo.name, wo.status))
-	if not wo.get("custom_bundles"):
-		frappe.throw(_("Is Work Order mein koi bundle scan nahi hua."))
-
 	lines = []
 	for w in waste or []:
 		L, W, pcs = _parse_inch(w.get("L")), _parse_inch(w.get("W")), flt(w.get("pieces"))
 		if L <= 0 or W <= 0 or pcs <= 0:
 			continue
 		lines.append(frappe._dict(item_code=w.get("item_code"), bundle_id=w.get("bundle_id"), L=L, W=W, pieces=pcs,
-			sqft=flt(L * W * pcs / 144, 3)))
+			sqft=flt(L * W * pcs / 144, 3), share=1))
+	return lines
+
+
+@frappe.whitelist()
+def complete_job(work_order, waste=None):
+	"""Submit the Work Order, transfer its bundles and finish it. `waste` = [{item_code, bundle_id, L, W, pieces}]
+	comes back into stock as Waste-Veneer (SQFT) in the Veneer Department, valued at the bundles' average rate."""
+	_check_role()
+	return _finish_wo(work_order, _waste_back(waste))
+
+
+def _finish_wo(work_order, lines):
+	wo = frappe.get_doc("Work Order", work_order)
+	if wo.docstatus == 2 or wo.status in ("Completed", "Stopped", "Closed", "Cancelled"):
+		frappe.throw(_("Work Order {0} pehle hi {1} hai.").format(wo.name, wo.status))
+	if not wo.get("custom_bundles"):
+		frappe.throw(_("Is Work Order mein koi bundle scan nahi hua."))
 	waste_sqft = flt(sum(x.sqft for x in lines), 3)
 	used = flt(sum(flt(b.sqft) for b in wo.custom_bundles), 3)
 	if waste_sqft >= used:
@@ -817,8 +860,9 @@ def complete_job(work_order, waste=None):
 		raw = [d for d in mf.items if d.s_warehouse and not d.is_finished_item and not d.get("secondary_item_type")]
 		qty = sum(flt(d.transfer_qty) for d in raw)
 		rate = flt(sum(flt(d.basic_amount) for d in raw) / qty, 4) if qty else 0
-		wood = {b.bundle_id: _wood(frappe.db.get_value("Item", b.item_code, "item_name") or b.item_code) for b in wo.custom_bundles}
-		parts = ["{0} {1:g} x {2:g} x {3:g}".format(wood.get(x.bundle_id) or _wood(x.item_code or ""), x.L, x.W, x.pieces) for x in lines]
+		wood = {b.bundle_id: _wood(frappe.db.get_value("Item", b.item_code, "item_name") or b.item_code) for b in wo.custom_bundles if b.bundle_id}
+		parts = ["{0} {1:g} x {2:g} x {3:g}{4}".format(wood.get(x.bundle_id) or _wood(x.item_code or ""), x.L, x.W, x.pieces,
+			"" if flt(x.share) >= 0.999 else " ({0:g}%)".format(flt(x.share * 100, 1))) for x in lines]
 		note = "Waste from {0}{1}: {2}".format(wo.name, " (" + wo.project + ")" if wo.project else "", "; ".join(parts))
 		mf.append("items", {
 			"item_code": WASTE_ITEM,
@@ -844,6 +888,77 @@ def complete_job(work_order, waste=None):
 	out["waste_sqft"] = waste_sqft
 	out["used_sqft"] = used
 	return out
+
+
+def _pool_lines(project):
+	"""Project lines that take veneer from a shared pool: they need a Work Order (BOM), their Sales Order is open
+	and none of their Work Orders is submitted yet."""
+	out = []
+	for so in _project_sos(project):
+		if so.status == "Completed":
+			continue
+		for it in frappe.get_all("Sales Order Item", filters={"parent": so.name, "parenttype": "Sales Order"},
+				fields=["name", "item_code", "stock_qty", "bom_no"], order_by="idx asc"):
+			if not (it.bom_no or frappe.db.get_value("Item", it.item_code, "default_bom")):
+				continue
+			if frappe.db.exists("Work Order", {"sales_order_item": it.name, "docstatus": 1}):
+				continue
+			out.append(frappe._dict(so=so.name, so_item=it.name, item_code=it.item_code, weight=flt(it.stock_qty),
+				wo=frappe.db.get_value("Work Order", {"sales_order_item": it.name, "docstatus": 0}, "name")))
+	return [x for x in out if x.weight > 0]
+
+
+@frappe.whitelist()
+def complete_project_job(project, waste=None):
+	"""The whole project's veneer was scanned once (bundles and waste). Make a Work Order for every line that needs
+	one, share the veneer - and the waste that comes back - between them by each line's SQFT, then finish them all."""
+	_check_role()
+	lines = _pool_lines(project)
+	if len(lines) < 1:
+		frappe.throw(_("Is project mein koi kaam (Work Order wali line) baqi nahi."))
+	pool = []
+	for x in lines:
+		if x.wo:
+			pool += frappe.get_all("Work Order Bundle", filters={"parent": x.wo, "parenttype": "Work Order"},
+				fields=["item_code", "bundle_id", "bundle_no", "size", "pieces", "sqft", "warehouse"], order_by="idx asc")
+	if not pool:
+		frappe.throw(_("Is project mein abhi koi veneer add nahi hua. Pehle 'Maal add' karein."))
+	from erpnext.selling.doctype.sales_order.sales_order import get_work_order_items, make_work_orders
+
+	for x in lines:
+		if not x.wo:
+			so = frappe.get_doc("Sales Order", x.so)
+			items = [i for i in get_work_order_items(so.name) if i.get("sales_order_item") == x.so_item]
+			if not items:
+				frappe.throw(_("{0} ka Work Order nahi ban sakta (BOM nahi, ya qty pehle hi poori).").format(x.item_code))
+			x.wo = make_work_orders(json.dumps({"items": items}), so.name, so.company, so.project)[0]
+	total = sum(x.weight for x in lines)
+	for x in lines:
+		x.share = x.weight / total
+	# share every pool row by SQFT; the last line takes the remainder so nothing is lost to rounding
+	for k, x in enumerate(lines):
+		wo = frappe.get_doc("Work Order", x.wo)
+		wo.set("custom_bundles", [])
+		for r in pool:
+			if k == len(lines) - 1:
+				sq = flt(flt(r.sqft) - sum(flt(flt(r.sqft) * y.share, 3) for y in lines[:-1]), 3)
+				pc = flt(flt(r.pieces) - sum(flt(flt(r.pieces) * y.share, 3) for y in lines[:-1]), 3)
+			else:
+				sq, pc = flt(flt(r.sqft) * x.share, 3), flt(flt(r.pieces) * x.share, 3)
+			if sq <= 0:
+				continue
+			wo.append("custom_bundles", {"item_code": r.item_code, "bundle_id": r.bundle_id, "bundle_no": r.bundle_no,
+				"size": r.size, "pieces": pc, "sqft": sq, "warehouse": r.warehouse})
+		_set_required(wo)
+		wo.save()
+	back = _waste_back(waste)
+	done = []
+	for x in lines:
+		mine = [frappe._dict(w, sqft=flt(w.sqft * x.share, 3), share=x.share) for w in back]
+		done.append(_finish_wo(x.wo, mine))
+	return {"work_orders": [d["work_order"] for d in done], "used_sqft": flt(sum(d["used_sqft"] for d in done), 3),
+		"waste_sqft": flt(sum(d["waste_sqft"] for d in done), 3), "project": project,
+		"shares": [{"work_order": x.wo, "item_code": x.item_code, "share": flt(x.share * 100, 1)} for x in lines]}
 
 
 @frappe.whitelist()
