@@ -133,6 +133,7 @@ class VeneerScan {
 					: `<span class="vs-warn-txt">${__("Bill nahi bana")}: ${p.unbilled.map((n) => `<a href="/app/sales-order/${encodeURIComponent(n)}">${this.esc(n)}</a>`).join(", ")}</span>`)
 				: "";
 			const cbtn = p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>` : "";
+			const pbtn = owner && p.money && p.money.due > 0.99 ? `<button class="btn btn-success btn-sm vs-ppay" data-p="${i}">💰 ${__("Payment")}</button>` : "";
 			return `<div class="vs-card${p.status === "Completed" ? " vs-card-done" : ""}">
 				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span>
 					${p.status === "Completed" ? `<span class="indicator-pill green">${__("Complete")}</span>` : ""}</div>
@@ -141,7 +142,7 @@ class VeneerScan {
 				${this.money_html(p)}
 				${(p.warnings || []).map((w) => `<div class="vs-warn-txt">⚠ ${this.esc(w)}</div>`).join("")}
 				${lines}
-				${dbtn || bbtn || cbtn ? `<div class="vs-line vs-btns">${dbtn} ${bbtn} ${cbtn}</div>` : ""}</div>`;
+				${dbtn || bbtn || cbtn || pbtn ? `<div class="vs-line vs-btns">${pbtn} ${dbtn} ${bbtn} ${cbtn}</div>` : ""}</div>`;
 		}).join(""));
 		$list.find(".vs-complete").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
@@ -152,6 +153,7 @@ class VeneerScan {
 			this.render();
 		});
 		$list.find(".vs-close").on("click", (e) => this.close_project(rows[cint($(e.currentTarget).attr("data-p"))]));
+		$list.find(".vs-ppay").on("click", (e) => this.project_pay(rows[cint($(e.currentTarget).attr("data-p"))]));
 		$list.find(".vs-deliver").on("click", (e) => {
 			this.target = rows[cint($(e.currentTarget).attr("data-p"))];
 			this.view = "deliver";
@@ -184,6 +186,41 @@ class VeneerScan {
 			this.view = "scan";
 			this.render();
 		});
+	}
+
+	project_pay(p) {
+		// owner: payment straight from the project - into its bill, or as an advance on its Sales Order
+		frappe.call({ method: VS_API + "project_payment_target", args: { project: p.project }, freeze: true }).then((r) => {
+			const m = r.message;
+			if (!m) return;
+			const go = (bill) => {
+				this.bill = bill;
+				this.pay_back = { project: p.project, view: this.view };
+				this.pay_state = null;
+				this.view = "pay";
+				this.render();
+			};
+			if (m.kind === "advance") {
+				go({ kind: "advance", name: m.sales_order, customer: m.customer, customer_name: m.customer_name, outstanding: m.due, pending_amount: 0 });
+				return;
+			}
+			const bills = m.bills || [];
+			if (bills.length === 1) { go(Object.assign({ kind: "bill" }, bills[0])); return; }
+			const d = new frappe.ui.Dialog({ title: __("Kaun se bill ki payment?"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+			d.fields_dict.h.$wrapper.html(bills.map((b, i) => `<div class="vs-card vs-tap vs-pb" data-i="${i}"><b>${this.esc(b.name)}</b> &middot; ${frappe.datetime.str_to_user(b.date)}
+				<div>${__("Bill")} ${format_currency(b.total)} &middot; ${__("Baqi")} <b>${format_currency(b.outstanding)}</b></div></div>`).join(""));
+			d.$wrapper.find(".vs-pb").on("click", (e) => { d.hide(); go(Object.assign({ kind: "bill" }, bills[cint($(e.currentTarget).attr("data-i"))])); });
+			d.show();
+		});
+	}
+
+	pay_done() {
+		const b = this.pay_back;
+		this.pay_back = null;
+		this.pay_state = null;
+		if (b && b.project) { this.open_project(b.project); return; }
+		this.view = "history";
+		this.render();
 	}
 
 	// ------------------------------------------------------------ projects history
@@ -801,18 +838,20 @@ class VeneerScan {
 		const ps = this.pay_state = this.pay_state && this.pay_state.bill === h.name ? this.pay_state
 			: { bill: h.name, amount: due, discount: "", reference: "", date: frappe.datetime.get_today(), amt_touched: false, file: null, ocr: null };
 		const online = this.pay_mode === "online";
+		const adv = h.kind === "advance";
 		this.$root.html(`
-			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Baad mein")}</button><b>${__("Payment")}</b></div>
+			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Baad mein")}</button><b>${adv ? __("Advance") : __("Payment")}</b></div>
 			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div>
-				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(due)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div></div>
+				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(due)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div>
+				${adv ? `<div><small>${__("Bill abhi submit nahi hua: ye advance Sales Order mein lagega")}</small></div>` : ""}</div>
 			<label style="margin-top:10px">📷 ${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
 			<div class="vs-ocr">${ps.file ? `<div class="vs-muted"><small>📎 ${this.esc(ps.file.name || __("picture"))} ${__("lagi hui hai")}</small></div>` : ""}${this.ocr_html(ps.ocr, due)}</div>
 			<div class="vs-btns" style="margin:10px 0">
 				<button class="btn ${!online ? "btn-primary" : "btn-default"} vs-pm" data-m="cash" style="flex:1">💵 ${__("Cash")}</button>
 				<button class="btn ${online ? "btn-primary" : "btn-default"} vs-pm" data-m="online" style="flex:1">🏦 ${__("Online Transfer")}</button></div>
 			<label>${__("Amount (jo paise aaye)")}</label><input class="form-control vs-pamt" inputmode="decimal" value="${this.esc(String(ps.amount))}">
-			<label style="margin-top:8px">${__("Discount (agar diya)")}</label><input class="form-control vs-pdis" inputmode="decimal" placeholder="0" value="${this.esc(String(ps.discount))}">
-			<div class="vs-muted"><small>${__("Discount likhne se Amount khud kam ho jata hai. Sirf discount dena ho (paisa nahi aaya) to Amount 0 likhein.")}</small></div>
+			${adv ? "" : `<label style="margin-top:8px">${__("Discount (agar diya)")}</label><input class="form-control vs-pdis" inputmode="decimal" placeholder="0" value="${this.esc(String(ps.discount))}">
+			<div class="vs-muted"><small>${__("Discount likhne se Amount khud kam ho jata hai. Sirf discount dena ho (paisa nahi aaya) to Amount 0 likhein.")}</small></div>`}
 			${online ? `<label style="margin-top:8px">${__("Reference / Transaction ID")} *</label><input class="form-control vs-pref" value="${this.esc(ps.reference)}">
 				<label style="margin-top:8px">${__("Slip ki date")}</label><input type="date" class="form-control vs-pdate" value="${this.esc(ps.date)}" max="${frappe.datetime.get_today()}">` : ""}
 			<div class="vs-muted" style="margin-top:6px">${owner
@@ -853,7 +892,7 @@ class VeneerScan {
 				this.render();
 			});
 		});
-		this.$root.find(".vs-back").on("click", () => { this.pay_state = null; this.view = "history"; this.render(); });
+		this.$root.find(".vs-back").on("click", () => this.pay_done());
 		this.$root.find(".vs-pm").on("click", (e) => { this.pay_mode = $(e.currentTarget).attr("data-m"); this.render(); });
 		this.$root.find(".vs-pgo").on("click", () => {
 			const amount = flt($amt.val()), discount = flt($dis.val());
@@ -868,17 +907,18 @@ class VeneerScan {
 				: `${__("Sirf discount")}: <b>${format_currency(discount)}</b> (${__("koi paisa nahi")})`;
 			frappe.confirm(msg, async () => {
 				const image = file ? await this.shrink(file) : null;
-				const r = await frappe.call({ method: VS_API + "record_payment", freeze: true,
-					args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference, image, posting_date: online ? posting_date : null } });
+				const r = adv
+					? await frappe.call({ method: VS_API + "record_advance", freeze: true,
+						args: { sales_order: h.name, mode: this.pay_mode, amount, reference, image, posting_date: online ? posting_date : null } })
+					: await frappe.call({ method: VS_API + "record_payment", freeze: true,
+						args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference, image, posting_date: online ? posting_date : null } });
 				if (!r || !r.message) return;
 				frappe.msgprint(r.message.status === "pending"
 					? { title: __("Payment owner ko bhej di"), indicator: "orange", message: __("Owner ke confirm karne par darj hogi.") }
 					: { title: __("Payment darj ho gayi"), indicator: "green",
-						message: `${this.esc(r.message.name)}<br>${__("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
+						message: `${this.esc(r.message.name)}<br>${adv ? __("Project par ab baqi") : __("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
 				this.pay_mode = null;
-				this.pay_state = null;
-				this.view = "history";
-				this.render();
+				this.pay_done();
 			});
 		});
 	}

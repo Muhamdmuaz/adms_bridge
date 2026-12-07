@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.25): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.26): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -1505,6 +1505,7 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		"mode_of_payment": mop, "party_type": "Customer", "party": si.customer,
 		"paid_from": si.debit_to, "paid_to": paid_to, "paid_amount": amount, "received_amount": amount,
 		"reference_no": reference or None, "reference_date": on if reference else None, "cost_center": cc,
+		"project": si.project or None,
 		"custom_remarks": 1,  # keep the tag: ERPNext rewrites remarks otherwise
 		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}".format(SCAN_TAG, mode.title(), si.name,
 			si.customer_name, _user_label(frappe.session.user)),
@@ -1526,6 +1527,80 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 			si.customer_name, si.name), "Payment Entry", pe.name)
 	return {"name": pe.name, "status": status,
 		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
+
+
+@frappe.whitelist()
+def project_payment_target(project):
+	"""Owner: where a payment for this project goes - its submitted bills that still have money due, or (no bill
+	submitted yet) an advance against the project's Sales Order."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Project ki payment sirf owner daal sakta hai."), frappe.PermissionError)
+	bills = frappe.get_all("Sales Invoice", filters={"project": project, "docstatus": 1, "is_return": 0, "outstanding_amount": [">", 0.99]},
+		fields=["name", "customer", "customer_name", "outstanding_amount", "rounded_total", "grand_total", "posting_date"],
+		order_by="posting_date asc")
+	if bills:
+		return {"kind": "bill", "bills": [{"name": b.name, "customer": b.customer, "customer_name": b.customer_name,
+			"outstanding": flt(b.outstanding_amount), "pending_amount": _pending_total(b.name),
+			"total": flt(b.rounded_total or b.grand_total), "date": str(b.posting_date)} for b in bills]}
+	sos = _project_sos(project)
+	money = _project_money(project, sos)
+	if not sos or money["due"] <= 0.99:
+		frappe.throw(_("Is project par kuch baqi nahi."))
+	so = ([s for s in sos if flt(s.per_billed) < 99.99] or sos)[0]
+	return {"kind": "advance", "sales_order": so.name, "customer": so.customer, "customer_name": so.customer_name,
+		"due": money["due"], "project": project}
+
+
+@frappe.whitelist()
+def record_advance(sales_order, mode, amount, reference=None, image=None, posting_date=None):
+	"""Owner: money for a project whose bill is not submitted yet - an advance against its Sales Order (whatever is
+	more than the order's remaining value stays as the project's advance)."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Project ki payment sirf owner daal sakta hai."), frappe.PermissionError)
+	from erpnext.accounts.party import get_party_account
+
+	so = frappe.get_doc("Sales Order", sales_order)
+	amount = flt(amount)
+	if so.docstatus != 1 or amount <= 0:
+		frappe.throw(_("Amount likhein."))
+	due = _project_money(so.project)["due"] if so.project else flt(so.rounded_total or so.grand_total) - flt(so.advance_paid)
+	if amount > due + 0.99:
+		frappe.throw(_("Amount ({0}) project ke baqi ({1}) se zyada hai.").format(amount, flt(due, 2)))
+	reference = (reference or "").strip()
+	if mode == "online":
+		if not reference:
+			frappe.throw(_("Online payment ka Reference / Transaction ID likhna zaroori hai."))
+		dup = frappe.db.get_value("Payment Entry", {"reference_no": reference, "docstatus": ["<", 2], "paid_to": BANK_ACCOUNT}, "name")
+		if dup:
+			frappe.throw(_("Ye Reference ID pehle hi ek payment mein lagi hai: {0}").format(dup))
+		paid_to, mop = BANK_ACCOUNT, ("Wire Transfer" if frappe.db.exists("Mode of Payment", "Wire Transfer") else None)
+		on = frappe.utils.getdate(posting_date) if posting_date else frappe.utils.getdate(nowdate())
+		if on > frappe.utils.getdate(nowdate()):
+			frappe.throw(_("Slip ki date aage ki nahi ho sakti."))
+	elif mode == "cash":
+		paid_to, mop, on = MAIN_CASH, "Cash", frappe.utils.getdate(nowdate())
+	else:
+		frappe.throw(_("Cash ya Online chunein."))
+	room = max(flt(so.rounded_total or so.grand_total) - flt(so.advance_paid), 0)
+	alloc = flt(min(amount, room), 2)
+	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+	pe = frappe.get_doc({
+		"doctype": "Payment Entry", "payment_type": "Receive", "company": so.company, "posting_date": on,
+		"mode_of_payment": mop, "party_type": "Customer", "party": so.customer,
+		"paid_from": get_party_account("Customer", so.customer, so.company), "paid_to": paid_to,
+		"paid_amount": amount, "received_amount": amount, "project": so.project or None,
+		"reference_no": reference or None, "reference_date": on if reference else None, "cost_center": cc,
+		"custom_remarks": 1,
+		"remarks": "{0} {1} advance for {2} ({3}{4}) - received by {5}".format(SCAN_TAG, mode.title(), so.name, so.customer_name,
+			", " + so.project if so.project else "", _user_label(frappe.session.user)),
+		"references": [{"reference_doctype": "Sales Order", "reference_name": so.name, "allocated_amount": alloc}] if alloc > 0 else [],
+	})
+	pe.insert()
+	_save_picture(image, None, "Payment Entry", pe.name)
+	pe.submit()
+	return {"name": pe.name, "status": "booked", "outstanding": _project_due(so.project) if so.project else flt(due - amount, 2)}
 
 
 def _discount_only(si, discount, image=None):
