@@ -11,6 +11,7 @@ The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 - Sale: a draft Sales Invoice is made for the customer with one row per bundle; the rate is left for the owner.
 """
 import base64
+import html
 import io
 import json
 import re
@@ -146,7 +147,8 @@ def _sqft_for(info, pieces):
 def _lines_text(desc):
 	"""Description HTML -> list of text lines."""
 	desc = re.sub(r"(?i)<\s*(br|/p|/div|/li)\s*/?>", "\n", desc or "")
-	return [t.strip() for t in strip_html(desc).splitlines() if t.strip()]
+	# &amp; etc. would show up as text on the page (it escapes again), so turn entities back into characters
+	return [t.strip() for t in html.unescape(strip_html(desc)).splitlines() if t.strip()]
 
 
 # ---------------------------------------------------------------- API used by the page
