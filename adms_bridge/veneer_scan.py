@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.23): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.24): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -158,6 +158,36 @@ def get_bundle(code):
 	if info.disabled:
 		frappe.throw(_("Bundle {0} disabled hai.").format(info.bundle_id))
 	return info
+
+
+@frappe.whitelist()
+def find_bundles(code):
+	"""What was scanned or typed: a bundle ID (QR / batch number) gives that one bundle; a bundle number written
+	on the bundle (e.g. 7, #7, T-1) gives every bundle carrying that number that still has stock."""
+	_check_role()
+	code = (code or "").strip()
+	bid = _bundle_id(code)
+	if frappe.db.exists("Batch", bid) and (len(bid) >= 6 or bid == code):
+		info = _bundle_info(bid)
+		if info.disabled:
+			frappe.throw(_("Bundle {0} disabled hai.").format(info.bundle_id))
+		return {"rows": [info], "empty": 0}
+	no = code.lstrip("#").strip()
+	if not no:
+		return {"rows": [], "empty": 0}
+	names = frappe.db.sql(
+		"""select name from `tabBatch` where disabled = 0 and ifnull(custom_bundle_no, '') != '' and item not like 'ZZ%%'
+			and (lower(custom_bundle_no) = lower(%s) or lower(custom_bundle_no) like lower(%s))
+		order by item, custom_bundle_no""", (no, "%-" + no), pluck=True)
+	rows, empty = [], 0
+	for n in names:
+		info = _bundle_info(n)
+		if info.stock_sqft > 0.001:
+			rows.append(info)
+		else:
+			empty += 1
+	rows.sort(key=lambda x: (x.item_name, x.bundle_no, x.bundle_id))
+	return {"rows": rows, "empty": empty}
 
 
 @frappe.whitelist()

@@ -167,7 +167,7 @@ class VeneerScan {
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Badlein")}</button><b>${__("Bundles scan karein")}</b></div>
 			${this.target_html()}
 			<button class="btn vs-big vs-dark vs-scan">${__("Scan Bundle")}<small>${__("Camera se sticker ka QR")}</small></button>
-			<div class="vs-manual"><input type="text" inputmode="numeric" class="form-control vs-code" placeholder="${__("Ya bundle ID likhein")}">
+			<div class="vs-manual"><input type="text" inputmode="numeric" class="form-control vs-code" placeholder="${__("Bundle ID ya bundle number (jaise 7)")}">
 				<button class="btn btn-default vs-open">${__("Kholein")}</button></div>
 			<div class="vs-sub">${__("Is dafa ke bundles")} (${this.lines.length})</div>
 			${this.lines.length ? this.lines_table(true) : `<div class="vs-muted">${__("Abhi koi bundle nahi.")}</div>`}
@@ -223,9 +223,36 @@ class VeneerScan {
 	}
 
 	lookup(code) {
-		frappe.call({ method: VS_API + "get_bundle", args: { code }, freeze: true }).then((r) => {
-			if (r.message) this.ask_pieces(r.message, null);
+		frappe.call({ method: VS_API + "find_bundles", args: { code }, freeze: true }).then((r) => {
+			const m = r.message || {};
+			const rows = m.rows || [];
+			if (rows.length === 1) { this.ask_pieces(rows[0], null); return; }
+			if (!rows.length) {
+				frappe.msgprint(m.empty
+					? __("Bundle number {0} ke {1} bundle(s) ka stock khatam hai.", [this.esc(code), m.empty])
+					: __("{0} naam ka koi bundle nahi mila.", [this.esc(code)]));
+				return;
+			}
+			this.choose_bundle(code, rows, m.empty);
 		});
+	}
+
+	choose_bundle(code, rows, empty) {
+		// one bundle number can sit on several bundles (different woods / deliveries): pick the right one
+		const d = new frappe.ui.Dialog({ title: __("Bundle #{0}: {1} bundles", [code.replace(/^#/, ""), rows.length]), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+		d.fields_dict.h.$wrapper.html(`${rows.map((b, i) => `<div class="vs-card vs-pickb" data-i="${i}" style="cursor:pointer">
+				<div><b>#${this.esc(b.bundle_no)}</b> &middot; <b>${this.esc(b.item_name)}</b></div>
+				<div>${__("Size")}: <b>${b.L} x ${b.W}</b> in &middot; ${this.num(b.avail_pieces)} / ${this.num(b.total_pieces)} pcs ${__("baqi")}
+					${b.reserved_sqft ? ` <span class="vs-warn-txt">(${__("kuch reserved")})</span>` : ""}</div>
+				<div class="vs-muted"><small>ID ${this.esc(b.bundle_id)}${b.date ? ` &middot; ${frappe.datetime.str_to_user(b.date)}` : ""}</small></div>
+			</div>`).join("")}
+			${empty ? `<div class="vs-muted"><small>${__("Is number ke {0} aur bundle(s) ka stock khatam hai.", [empty])}</small></div>` : ""}`);
+		d.$wrapper.find(".vs-pickb").on("click", (e) => {
+			const b = rows[cint($(e.currentTarget).attr("data-i"))];
+			d.hide();
+			this.ask_pieces(b, null);
+		});
+		d.show();
 	}
 
 	wood_warning(info) {
