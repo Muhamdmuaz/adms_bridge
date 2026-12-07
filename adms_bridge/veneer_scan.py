@@ -1603,6 +1603,42 @@ def record_advance(sales_order, mode, amount, reference=None, image=None, postin
 	return {"name": pe.name, "status": "booked", "outstanding": _project_due(so.project) if so.project else flt(due - amount, 2)}
 
 
+@frappe.whitelist()
+def project_discount(project, amount, submit_draft=0):
+	"""Owner: a discount on a project, taken off its submitted bills (oldest first). Bills are always submitted at
+	full value; with submit_draft the project's draft bills are submitted first."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Discount sirf owner de sakta hai."), frappe.PermissionError)
+	amount = flt(amount, 2)
+	if amount <= 0:
+		frappe.throw(_("Discount ki raqam likhein."))
+	if cint(submit_draft):
+		for d in frappe.get_all("Sales Invoice", filters={"project": project, "docstatus": 0, "is_return": 0}, pluck="name"):
+			si = frappe.get_doc("Sales Invoice", d)
+			si.set_posting_time = 1
+			si.submit()
+	bills = frappe.get_all("Sales Invoice", filters={"project": project, "docstatus": 1, "is_return": 0, "outstanding_amount": [">", 0.99]},
+		fields=["name", "outstanding_amount"], order_by="posting_date asc")
+	room = sum(flt(b.outstanding_amount) - _pending_total(b.name) for b in bills)
+	if not bills:
+		if frappe.db.exists("Sales Invoice", {"project": project, "docstatus": 0, "is_return": 0}):
+			frappe.throw(_("Is project ka bill abhi Draft hai. Pehle bill submit hoga, phir discount lagega."), title=_("Bill draft hai"))
+		frappe.throw(_("Is project ka koi bill nahi jis par discount lag sake."))
+	if amount > room + 0.99:
+		frappe.throw(_("Discount ({0}) bill ke baqi ({1}) se zyada hai.").format(amount, flt(room, 2)))
+	left, made = amount, []
+	for b in bills:
+		if left <= 0.005:
+			break
+		take = flt(min(left, flt(b.outstanding_amount) - _pending_total(b.name)), 2)
+		if take <= 0.005:
+			continue
+		made.append(_discount_only(frappe.get_doc("Sales Invoice", b.name), take)["name"])
+		left = flt(left - take, 2)
+	return {"entries": made, "due": _project_due(project)}
+
+
 def _discount_only(si, discount, image=None):
 	"""No money now, only a discount on what is left: Discount Account Dr, customer Cr against the bill."""
 	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else frappe.get_cached_value("Company", si.company, "cost_center")

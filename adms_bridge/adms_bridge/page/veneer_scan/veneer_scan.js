@@ -133,7 +133,8 @@ class VeneerScan {
 					: `<span class="vs-warn-txt">${__("Bill nahi bana")}: ${p.unbilled.map((n) => `<a href="/app/sales-order/${encodeURIComponent(n)}">${this.esc(n)}</a>`).join(", ")}</span>`)
 				: "";
 			const cbtn = p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>` : "";
-			const pbtn = owner && p.money && p.money.due > 0.99 ? `<button class="btn btn-success btn-sm vs-ppay" data-p="${i}">💰 ${__("Payment")}</button>` : "";
+			const pbtn = owner && p.money && p.money.due > 0.99 ? `<button class="btn btn-success btn-sm vs-ppay" data-p="${i}">💰 ${__("Payment")}</button>
+				<button class="btn btn-default btn-sm vs-pdisc" data-p="${i}">🏷️ ${__("Discount")}</button>` : "";
 			return `<div class="vs-card${p.status === "Completed" ? " vs-card-done" : ""}">
 				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span>
 					${p.status === "Completed" ? `<span class="indicator-pill green">${__("Complete")}</span>` : ""}</div>
@@ -154,6 +155,7 @@ class VeneerScan {
 		});
 		$list.find(".vs-close").on("click", (e) => this.close_project(rows[cint($(e.currentTarget).attr("data-p"))]));
 		$list.find(".vs-ppay").on("click", (e) => this.project_pay(rows[cint($(e.currentTarget).attr("data-p"))]));
+		$list.find(".vs-pdisc").on("click", (e) => this.project_discount(rows[cint($(e.currentTarget).attr("data-p"))], reload));
 		$list.find(".vs-deliver").on("click", (e) => {
 			this.target = rows[cint($(e.currentTarget).attr("data-p"))];
 			this.view = "deliver";
@@ -212,6 +214,25 @@ class VeneerScan {
 			d.$wrapper.find(".vs-pb").on("click", (e) => { d.hide(); go(Object.assign({ kind: "bill" }, bills[cint($(e.currentTarget).attr("data-i"))])); });
 			d.show();
 		});
+	}
+
+	project_discount(p, reload) {
+		// owner: discount on the project, taken off its bill (a draft bill is submitted at full value first)
+		const due = p.money ? flt(p.money.due) : 0;
+		const draft = (p.draft_bills || []).length && (p.unbilled || []).length;
+		frappe.prompt({ fieldtype: "Currency", fieldname: "amount", label: __("Discount kitna? (baqi {0})", [format_currency(due)]), reqd: 1 }, (v) => {
+			const amt = flt(v.amount);
+			if (amt <= 0 || amt > due + 0.99) { frappe.msgprint(__("Discount 0 se zyada aur baqi raqam tak hona chahiye.")); return; }
+			const msg = `${__("Discount")}: <b>${format_currency(amt)}</b> ${__("project")} ${this.esc(p.project)}`
+				+ (draft ? `<br>${__("Bill abhi Draft hai: pehle poori raqam par submit hoga, phir discount lagega.")}` : "")
+				+ `<br>${__("Is ke baad baqi")}: <b>${format_currency(due - amt)}</b>`;
+			frappe.confirm(msg, () =>
+				frappe.call({ method: VS_API + "project_discount", args: { project: p.project, amount: amt, submit_draft: draft ? 1 : 0 }, freeze: true }).then((r) => {
+					if (!r.message) return;
+					frappe.show_alert({ message: __("Discount lag gaya. Ab baqi: {0}", [format_currency(r.message.due)]), indicator: "green" }, 6);
+					if (reload) reload();
+				}));
+		}, __("Project Discount"), __("Aage"));
 	}
 
 	pay_done() {
