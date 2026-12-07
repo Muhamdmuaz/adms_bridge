@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.24): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.25): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -190,97 +190,310 @@ def find_bundles(code):
 	return {"rows": rows, "empty": empty}
 
 
+# ---------------------------------------------------------------- projects: steps, history, money (owner only)
+
+DELIVERY_TAG = "[Veneer Scan] Delivery ijazat"
+STEPS = (("maal", "Maal"), ("kaam", "Kaam"), ("delivery", "Delivery"), ("bill", "Bill"), ("paise", "Paise"), ("complete", "Complete"))
+
+
+def _project_sos(project):
+	return frappe.get_all(
+		"Sales Order",
+		filters={"project": project, "docstatus": 1, "status": ["not in", ["Closed", "Cancelled"]]},
+		fields=["name", "customer", "customer_name", "transaction_date", "per_delivered", "per_billed", "status",
+			"grand_total", "rounded_total"],
+		order_by="transaction_date asc",
+	)
+
+
+def _project_money(project, sos=None):
+	"""What the project is worth and what has come in. Money comes three ways: against the bill, as an advance
+	against the Sales Order, or as an advance tagged with the project only. Discount entries on the bill count
+	as settled."""
+	sos = _project_sos(project) if sos is None else sos
+	so_names = [s.name for s in sos]
+	sis = frappe.get_all("Sales Invoice", filters={"project": project, "docstatus": 1},
+		fields=["name", "is_return", "grand_total", "rounded_total"])
+	si_names = [s.name for s in sis]
+	order_total = sum(flt(s.rounded_total or s.grand_total) for s in sos)
+	billed = sum(flt(s.rounded_total or s.grand_total) for s in sis if not s.is_return)
+	fully_billed = bool(sos) and all(flt(s.per_billed) >= 99.99 for s in sos)
+	value = billed if fully_billed else max(order_total, billed)
+	received = 0
+	refs = so_names + si_names
+	if refs:
+		received += flt(frappe.db.sql(
+			"""select sum(r.allocated_amount) from `tabPayment Entry Reference` r join `tabPayment Entry` p on p.name = r.parent
+			where p.docstatus = 1 and r.reference_doctype in ('Sales Order', 'Sales Invoice') and r.reference_name in %(refs)s""",
+			{"refs": refs})[0][0])
+	received += flt(frappe.db.sql(
+		"""select sum(unallocated_amount) from `tabPayment Entry`
+		where docstatus = 1 and payment_type = 'Receive' and project = %s""", (project,))[0][0])
+	if si_names:
+		received += flt(frappe.db.sql(
+			"""select sum(a.credit_in_account_currency - a.debit_in_account_currency) from `tabJournal Entry Account` a
+			join `tabJournal Entry` j on j.name = a.parent
+			where j.docstatus = 1 and a.party_type = 'Customer' and a.reference_type = 'Sales Invoice'
+				and a.reference_name in %(s)s""", {"s": si_names})[0][0])
+	due = flt(value - received, 2)
+	return {"total": flt(value, 2), "received": flt(received, 2), "due": due if abs(due) > 0.99 else 0,
+		"fully_billed": fully_billed}
+
+
+def _project_due(project):
+	return max(_project_money(project)["due"], 0)
+
+
+def _delivery_gate(project, due):
+	"""For staff: may they deliver now? ok (nothing due) / need (ask the owner) / requested / approved."""
+	if due <= 0.99:
+		return "ok"
+	t = frappe.get_all("ToDo", filters={"reference_type": "Project", "reference_name": project,
+		"description": ["like", DELIVERY_TAG + "%"], "status": ["in", ["Open", "Closed"]]},
+		fields=["name", "status", "description"], order_by="creation desc", limit_page_length=1)
+	if t:
+		if t[0].status == "Open":
+			return "requested"
+		if "[APPROVED" in (t[0].description or "") and "[USED" not in (t[0].description or ""):
+			return "approved"
+	return "need"
+
+
+def _project_card(p, owner, detail=True):
+	sos = _project_sos(p.name)
+	if not sos:
+		return None
+	lines, warnings = [], []
+	for s in sos:
+		for it in frappe.get_all(
+			"Sales Order Item",
+			filters={"parent": s.name, "parenttype": "Sales Order"},
+			fields=["name", "item_code", "description", "qty", "uom", "bom_no", "delivered_qty", "stock_qty", "conversion_factor"],
+			order_by="idx asc",
+		):
+			bom = it.bom_no or frappe.db.get_value("Item", it.item_code, "default_bom")
+			wos = frappe.get_all("Work Order", filters={"sales_order_item": it.name, "docstatus": ["<", 2]},
+				fields=["name", "docstatus", "status", "produced_qty"], order_by="creation asc")
+			bundles = []
+			for w in wos:
+				bundles += frappe.get_all("Work Order Bundle", filters={"parent": w.name, "parenttype": "Work Order"},
+					fields=["item_code", "bundle_id", "bundle_no", "pieces", "sqft"], order_by="idx asc")
+			produced = sum(flt(w.produced_qty) for w in wos if w.docstatus == 1)
+			delivered = flt(it.delivered_qty)
+			text = _lines_text(it.description)
+			if bom and delivered > produced + 0.01:
+				warnings.append(_("{0}: {1} {2} deliver hua, lekin kaam (Work Order) sirf {3} ka darj hai").format(
+					(text[0] if text else it.item_code), frappe.format(delivered), it.uom, frappe.format(produced)))
+			lines.append({
+				"so": s.name, "so_item": it.name, "item_code": it.item_code, "text": text,
+				"qty": flt(it.qty, 3), "uom": it.uom, "has_bom": bool(bom),
+				"can_scan": bool(bom) and s.status != "Completed" and not any(w.docstatus == 1 for w in wos),
+				"complete_wo": next((w.name for w in wos if (w.docstatus == 0 and bundles)
+					or (w.docstatus == 1 and w.status in ("Not Started", "In Process"))), None),
+				"pending": max(flt(it.qty) - delivered, 0),
+				"produced": flt(produced, 3), "delivered": flt(delivered, 3),
+				"work_done": (not bom) or produced >= flt(it.qty) - 0.01,
+				"work_orders": [{"name": w.name, "docstatus": w.docstatus, "status": w.status} for w in wos],
+				"bundles": bundles,
+			})
+	money = _project_money(p.name, sos)
+	scan = [l for l in lines if l["has_bom"]]
+	delivered = all(flt(s.per_delivered) >= 99.99 for s in sos)
+	some_delivered = any(flt(s.per_delivered) > 0 for s in sos)
+	state = {
+		"maal": "done" if (not scan or any(l["bundles"] or l["work_orders"] for l in scan)) else "todo",
+		"kaam": "done" if all(l["work_done"] for l in scan) else ("warn" if warnings else "todo"),
+		"delivery": "done" if delivered else ("part" if some_delivered else "todo"),
+		"bill": "done" if money["fully_billed"] else "todo",
+		"paise": "done" if money["due"] <= 0.99 else "todo",
+		"complete": "done" if p.status == "Completed" else "todo",
+	}
+	steps = [{"key": k, "label": _(lbl), "state": state[k]} for k, lbl in STEPS if owner or k != "paise"]
+	nxt = next((s["key"] for s in steps if s["state"] != "done"), None)
+	card = {
+		"project": p.name, "project_name": p.project_name, "status": p.status,
+		"customer": sos[0].customer, "customer_name": sos[0].customer_name, "date": str(sos[0].transaction_date),
+		"sales_orders": [s.name for s in sos], "steps": steps, "next": nxt, "warnings": warnings,
+		"can_deliver": p.status != "Completed" and any(flt(s.per_delivered) < 100 for s in sos),
+		"can_close": p.status != "Completed" and delivered and not any(l["complete_wo"] for l in lines),
+		"unbilled": [s.name for s in sos if flt(s.per_billed) < 99.99],
+		"delivery_gate": "ok" if owner else _delivery_gate(p.name, money["due"]),
+	}
+	if owner:
+		card["money"] = money
+		card["draft_bills"] = frappe.get_all("Sales Invoice", filters={"project": p.name, "docstatus": 0, "is_return": 0},
+			fields=["name", "rounded_total", "grand_total"])
+	if detail:
+		card["lines"] = lines
+	return card
+
+
 @frappe.whitelist()
 def open_projects(txt=None):
 	_check_role()
 	txt = (txt or "").strip().lower()
-	projects = frappe.get_all(
-		"Project",
-		filters={"status": "Open"},
-		fields=["name", "project_name", "creation"],
-		order_by="creation desc",
-		limit_page_length=200,
-	)
+	owner = _is_owner()
 	out = []
-	for p in projects:
-		sos = frappe.get_all(
-			"Sales Order",
-			filters={"project": p.name, "docstatus": 1, "status": ["!=", "Closed"]},
-			fields=["name", "customer", "customer_name", "transaction_date", "per_delivered", "per_billed", "status"],
-			order_by="transaction_date asc",
-		)
-		if not sos:
+	for p in frappe.get_all("Project", filters={"status": "Open"}, fields=["name", "project_name", "status", "customer", "creation"],
+			order_by="creation desc", limit_page_length=300):
+		if txt and not _project_matches(p, txt):
 			continue
-		hay = " ".join([p.name, p.project_name or ""] + [f"{s.customer} {s.customer_name}" for s in sos]).lower()
-		if txt and txt not in hay:
-			continue
-		lines = []
-		for s in sos:
-			for it in frappe.get_all(
-				"Sales Order Item",
-				filters={"parent": s.name, "parenttype": "Sales Order"},
-				fields=["name", "item_code", "description", "qty", "uom", "bom_no", "delivered_qty", "stock_qty", "conversion_factor"],
-				order_by="idx asc",
-			):
-				bom = it.bom_no or frappe.db.get_value("Item", it.item_code, "default_bom")
-				wos = frappe.get_all(
-					"Work Order",
-					filters={"sales_order_item": it.name, "docstatus": ["<", 2]},
-					fields=["name", "docstatus", "status"],
-					order_by="creation asc",
-				)
-				bundles = []
-				for w in wos:
-					bundles += frappe.get_all(
-						"Work Order Bundle",
-						filters={"parent": w.name, "parenttype": "Work Order"},
-						fields=["item_code", "bundle_id", "bundle_no", "pieces", "sqft"],
-						order_by="idx asc",
-					)
-				lines.append(
-					{
-						"so": s.name,
-						"so_item": it.name,
-						"item_code": it.item_code,
-						"text": _lines_text(it.description),
-						"qty": flt(it.qty, 3),
-						"uom": it.uom,
-						"can_scan": bool(bom) and s.status != "Completed" and not any(w.docstatus == 1 for w in wos),
-						"complete_wo": next(
-							(
-								w.name
-								for w in wos
-								if (w.docstatus == 0 and bundles)
-								or (w.docstatus == 1 and w.status in ("Not Started", "In Process"))
-							),
-							None,
-						),
-						"pending": max(flt(it.qty) - flt(it.delivered_qty), 0),
-						"work_orders": [
-							{"name": w.name, "docstatus": w.docstatus, "status": w.status} for w in wos
-						],
-						"bundles": bundles,
-					}
-				)
-		out.append(
-			{
-				"project": p.name,
-				"project_name": p.project_name,
-				"customer": sos[0].customer,
-				"customer_name": sos[0].customer_name,
-				"date": str(sos[0].transaction_date),
-				"sales_orders": [s.name for s in sos],
-				"can_deliver": any(flt(s.per_delivered) < 100 for s in sos),
-				"can_close": all(flt(s.per_delivered) >= 99.99 for s in sos)
-				and not any(l["complete_wo"] for l in lines),
-				"outstanding": _project_due(p.name),
-				"unbilled": [s.name for s in sos if flt(s.per_billed) < 99.99],
-				"lines": lines,
-			}
-		)
+		card = _project_card(p, owner)
+		if card:
+			out.append(card)
 		if len(out) >= 40:
 			break
 	return out
+
+
+def _project_matches(p, txt):
+	hay = " ".join([p.name, p.project_name or "", p.customer or ""] + [
+		f"{s.customer} {s.customer_name}" for s in frappe.get_all("Sales Order", filters={"project": p.name, "docstatus": 1},
+			fields=["customer", "customer_name"])]).lower()
+	return txt in hay
+
+
+@frappe.whitelist()
+def get_project(project):
+	_check_role()
+	p = frappe.db.get_value("Project", project, ["name", "project_name", "status", "customer"], as_dict=True)
+	if not p:
+		frappe.throw(_("Project {0} nahi mila.").format(project))
+	return _project_card(p, _is_owner())
+
+
+@frappe.whitelist()
+def projects_history(txt=None, show="all", start=0):
+	"""All projects that have a Sales Order, newest first, 25 at a time. show: all / open / delivery / complete / due."""
+	_check_role()
+	owner = _is_owner()
+	txt = (txt or "").strip().lower()
+	if show == "due" and not owner:
+		show = "all"
+	filters = {}
+	if show in ("open", "delivery", "due"):
+		filters["status"] = "Open"
+	elif show == "complete":
+		filters["status"] = "Completed"
+	projects = frappe.get_all("Project", filters=filters, fields=["name", "project_name", "status", "customer", "creation"],
+		order_by="creation desc", limit_page_length=0)
+	out, i, start = [], cint(start), cint(start)
+	for i in range(start, len(projects)):
+		p = projects[i]
+		if txt and not _project_matches(p, txt):
+			continue
+		card = _project_card(p, owner, detail=False)
+		if not card:
+			continue
+		if show == "delivery" and not card["can_deliver"]:
+			continue
+		if show == "due" and card["money"]["due"] <= 0.99:
+			continue
+		out.append(card)
+		if len(out) >= 25:
+			return {"rows": out, "next": i + 1}
+	return {"rows": out, "next": None}
+
+
+@frappe.whitelist()
+def request_delivery(project):
+	"""Staff: money is still due on the project, ask the owner to allow one delivery."""
+	_check_role()
+	due = _project_due(project)
+	gate = _delivery_gate(project, due)
+	if gate in ("ok", "approved", "requested"):
+		return {"gate": gate}
+	pname = frappe.db.get_value("Project", project, "project_name") or project
+	cust = (_project_sos(project) or [frappe._dict(customer_name="")])[0].customer_name
+	owners = [u for u in frappe.get_all("Has Role", filters={"role": "System Manager", "parenttype": "User"}, pluck="parent")
+		if u not in ("Administrator", "Guest") and frappe.db.get_value("User", u, "enabled")]
+	todo = frappe.get_doc({"doctype": "ToDo", "status": "Open", "priority": "High", "date": nowdate(),
+		"allocated_to": owners[0] if owners else "Administrator", "assigned_by": frappe.session.user,
+		"reference_type": "Project", "reference_name": project,
+		"description": "{0}: {1} ({2}) - {3} deliver karna chahte hain, paise baqi hain".format(
+			DELIVERY_TAG, cust, pname, _user_label(frappe.session.user))})
+	todo.insert(ignore_permissions=True)
+	_notify_owners(_("Delivery ki ijazat: {0} ({1}) - {2} poochh rahe hain").format(cust, project, _user_label(frappe.session.user)),
+		"Project", project)
+	return {"gate": "requested", "todo": todo.name}
+
+
+def _delivery_todo(name):
+	t = frappe.get_doc("ToDo", name)
+	if not (t.description or "").startswith(DELIVERY_TAG) or t.reference_type != "Project":
+		frappe.throw(_("Ye delivery ki ijazat wali entry nahi."))
+	return t
+
+
+@frappe.whitelist()
+def answer_delivery(todo, allow):
+	"""Owner: allow (or refuse) one delivery while money is due."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Sirf owner ijazat de sakta hai."), frappe.PermissionError)
+	t = _delivery_todo(todo)
+	allow = cint(allow)
+	t.status = "Closed" if allow else "Cancelled"
+	t.description = (t.description or "") + (" [APPROVED by {0} {1}]" if allow else " [REFUSED by {0} {1}]").format(
+		_user_label(frappe.session.user), frappe.utils.now_datetime().strftime("%d-%m %H:%M"))
+	t.save(ignore_permissions=True)
+	_notify_user(t.assigned_by, (_("Owner ne delivery ki ijazat de di: {0}") if allow else _("Owner ne delivery ki ijazat nahi di: {0}")).format(
+		t.reference_name), "Project", t.reference_name)
+	return {"ok": True}
+
+
+@frappe.whitelist()
+def deliver_project(project, so_items):
+	"""Delivery Notes (one per Sales Order) for the chosen Sales Order lines of a project. Staff can deliver while
+	money is due only with the owner's permission, which is used up by this delivery."""
+	_check_role()
+	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+
+	chosen = set(json.loads(so_items) if isinstance(so_items, str) else (so_items or []))
+	if not chosen:
+		frappe.throw(_("Kam az kam ek cheez chunein."))
+	owner = _is_owner()
+	due = _project_due(project)
+	gate = "ok" if owner else _delivery_gate(project, due)
+	if gate != "ok" and gate != "approved":
+		frappe.throw(_("Is project ke paise baqi hain. Deliver karne ke liye owner ki ijazat chahiye."), title=_("Ijazat chahiye"))
+	made = []
+	for so in [s.name for s in _project_sos(project)]:
+		dn = make_delivery_note(so)
+		dn.set("items", [d for d in dn.items if d.so_detail in chosen])
+		if not dn.items:
+			continue
+		dn.insert()
+		dn.submit()
+		made.append(dn.name)
+	if not made:
+		frappe.throw(_("Deliver karne ke liye koi line nahi bachi."))
+	if gate == "approved":
+		t = frappe.get_all("ToDo", filters={"reference_type": "Project", "reference_name": project, "status": "Closed",
+			"description": ["like", DELIVERY_TAG + "%[APPROVED%"]}, pluck="name", order_by="creation desc", limit_page_length=1)
+		if t:
+			frappe.db.set_value("ToDo", t[0], "description",
+				(frappe.db.get_value("ToDo", t[0], "description") or "") + " [USED {0}]".format(", ".join(made)))
+	if owner and due > 0.99:
+		pass  # the owner was shown what is due before confirming
+	elif gate == "approved":
+		_notify_owners(_("{0} ne ijazat se deliver kiya: {1} ({2})").format(_user_label(frappe.session.user), project,
+			", ".join(made)), "Project", project)
+	return {"doctype": "Delivery Note", "name": made[0], "others": made[1:]}
+
+
+@frappe.whitelist()
+def submit_project_bill(invoice):
+	"""Owner: submit a project's draft bill as it is (full amount)."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Project ka bill sirf owner submit kar sakta hai."), frappe.PermissionError)
+	si = frappe.get_doc("Sales Invoice", invoice)
+	if si.docstatus != 0 or not si.project:
+		frappe.throw(_("Ye project ka draft bill nahi."))
+	si.set_posting_time = 1
+	si.submit()
+	return {"name": si.name, "total": flt(si.rounded_total or si.grand_total), "outstanding": flt(si.outstanding_amount)}
 
 
 @frappe.whitelist()
@@ -640,6 +853,9 @@ def deliver(sales_order, so_items=None):
 	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 
 	chosen = json.loads(so_items) if isinstance(so_items, str) else so_items
+	project = frappe.db.get_value("Sales Order", sales_order, "project")
+	if project and not _is_owner() and _delivery_gate(project, _project_due(project)) not in ("ok", "approved"):
+		frappe.throw(_("Is project ke paise baqi hain. Deliver karne ke liye owner ki ijazat chahiye."), title=_("Ijazat chahiye"))
 	dn = make_delivery_note(sales_order)
 	if chosen is not None:
 		dn.set("items", [d for d in dn.items if d.so_detail in set(chosen)])
@@ -663,28 +879,22 @@ def complete_project(project):
 		problems.append(_("Abhi deliver nahi hua: {0}").format(", ".join(left)))
 	unbilled = [s.name for s in sos if flt(s.per_billed) < 99.99]
 	if unbilled:
-		problems.append(_("Is ka bill (Sales Invoice) poora submit nahi hua: {0}").format(", ".join(unbilled)))
+		problems.append(_("Is ka bill (Sales Invoice) poora submit nahi hua: {0}").format(", ".join(unbilled))
+			+ ("" if _is_owner() else " " + _("(owner submit karenge)")))
 	open_wo = frappe.get_all("Work Order", filters={"project": project, "docstatus": ["<", 2],
 		"status": ["not in", ["Completed", "Stopped", "Closed"]]}, pluck="name")
 	if open_wo:
 		problems.append(_("Ye Work Order abhi mukammal nahi: {0}").format(", ".join(open_wo)))
 	due = _project_due(project)
 	if due > 0.99:
-		problems.append(_("Customer par is project ke abhi {0} baqi hain.").format(frappe.format(due, {"fieldtype": "Currency"})))
+		problems.append(_("Customer par is project ke abhi {0} baqi hain.").format(frappe.format(due, {"fieldtype": "Currency"}))
+			if _is_owner() else _("Is project ke paise abhi nahi aaye. Owner se baat karein."))
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Project abhi Complete nahi ho sakta"))
 	doc = frappe.get_doc("Project", project)
 	doc.status = "Completed"
 	doc.save()
 	return {"doctype": "Project", "name": doc.name, "status": doc.status}
-
-
-def _project_due(project):
-	return flt(
-		frappe.db.sql(
-			"select sum(outstanding_amount) from `tabSales Invoice` where project = %s and docstatus = 1", (project,)
-		)[0][0]
-	)
 
 
 # ---------------------------------------------------------------- sale history, bundle history, returns, sharing
@@ -1401,7 +1611,15 @@ def pending_payments():
 		if d["mode"] == "cash":  # cash taken minus cash given back on returns = what he owes the owner
 			sign = 1 if d["type"] == "Receive" else -1
 			people[d["by"]] = flt(people.get(d["by"], 0) + sign * d["amount"], 2)
-	return {"owner": owner, "rows": rows, "cash_by_person": people, "returns": returns, "old_drafts": old}
+	deliveries = []
+	if owner:
+		for t in frappe.get_all("ToDo", filters={"status": "Open", "reference_type": "Project", "description": ["like", DELIVERY_TAG + "%"]},
+				fields=["name", "reference_name", "assigned_by", "creation", "description"], order_by="creation desc"):
+			sos = _project_sos(t.reference_name)
+			deliveries.append({"todo": t.name, "project": t.reference_name, "party": sos[0].customer_name if sos else "",
+				"by": _user_label(t.assigned_by), "date": str(t.creation)[:10], "due": _project_due(t.reference_name)})
+	return {"owner": owner, "rows": rows, "cash_by_person": people, "returns": returns, "old_drafts": old,
+		"deliveries": deliveries}
 
 
 @frappe.whitelist()

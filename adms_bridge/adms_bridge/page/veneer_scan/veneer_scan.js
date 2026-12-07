@@ -38,7 +38,7 @@ class VeneerScan {
 	render() {
 		const views = { home: "view_home", pick: "view_pick", scan: "view_scan", confirm: "view_confirm", done: "view_done",
 			complete: "view_complete", deliver: "view_deliver", history: "view_history", ret: "view_return",
-			bill: "view_bill", pay: "view_pay" };
+			bill: "view_bill", pay: "view_pay", phist: "view_phist", proj: "view_proj" };
 		this.$root.empty();
 		this[views[this.view]]();
 		window.scrollTo(0, 0);
@@ -50,8 +50,10 @@ class VeneerScan {
 			<div class="vs-title">${__("Ye veneer kis ke liye hai?")}</div>
 			<button class="btn vs-big vs-blue" data-m="project">${__("Project")}<small>${__("Work Order mein jayega")}</small></button>
 			<button class="btn vs-big vs-green" data-m="sale">${__("Sale")}<small>${__("Draft bill banega, rate aap lagayenge")}</small></button>
-			<button class="btn vs-big vs-light vs-hist">${__("Sale History / Return")}<small>${__("Pichli sales, bill share, maal wapis")}</small></button>`);
+			<button class="btn vs-big vs-light vs-hist">${__("Sale History / Return")}<small>${__("Pichli sales, bill share, maal wapis")}</small></button>
+			<button class="btn vs-big vs-light vs-phist">${__("Projects History")}<small>${__("Sab projects, har ek ka step")}</small></button>`);
 		this.$root.find(".vs-hist").on("click", () => { this.view = "history"; this.render(); });
+		this.$root.find(".vs-phist").on("click", () => { this.view = "phist"; this.render(); });
 		this.$root.find("[data-m]").on("click", (e) => {
 			this.mode = $(e.currentTarget).attr("data-m");
 			this.target = null;
@@ -83,35 +85,63 @@ class VeneerScan {
 		frappe.call({ method: VS_API + method, args: { txt } }).then((r) => {
 			const rows = r.message || [];
 			if (!rows.length) { $list.html(`<div class="vs-muted">${__("Kuch nahi mila.")}</div>`); return; }
-			if (this.mode === "project") this.render_projects($list, rows);
+			if (this.mode === "project") this.render_projects($list, rows, () => this.load_pick(this.$root.find(".vs-search").val() || ""));
 			else this.render_customers($list, rows);
 		});
 	}
 
-	render_projects($list, rows) {
+	steps_html(p) {
+		const icon = { done: "✓", part: "◐", warn: "⚠", todo: "○" };
+		return `<div class="vs-steps">${(p.steps || []).map((s) => `<span class="vs-step vs-st-${s.state}${s.key === p.next ? " vs-next" : ""}">${icon[s.state] || "○"} ${this.esc(s.label)}</span>`).join("")}</div>`;
+	}
+
+	money_html(p) {
+		const m = p.money;
+		if (!m) return "";
+		return `<div class="vs-money">${__("Kul")} <b>${format_currency(m.total)}</b> &middot; ${__("Mila")} <b>${format_currency(m.received)}</b> &middot;
+			${m.due < 0 ? `<span style="color:var(--green-600)">${__("Advance zyada")} <b>${format_currency(-m.due)}</b></span>`
+				: m.due > 0 ? `<span style="color:var(--red-600)">${__("Baqi")} <b>${format_currency(m.due)}</b></span>` : `<span style="color:var(--green-600)">${__("Poore mil gaye")} ✓</span>`}</div>`;
+	}
+
+	render_projects($list, rows, reload) {
+		const owner = frappe.user.has_role("System Manager");
 		$list.html(rows.map((p, i) => {
-			const lines = p.lines.map((l, j) => {
+			const lines = (p.lines || []).map((l, j) => {
 				const wo = (l.work_orders || []).map((w) => `${this.esc(w.name)} (${w.docstatus ? this.esc(w.status) : "Draft"})`).join(", ");
 				const used = (l.bundles || []).map((b) => `#${this.esc(b.bundle_no || b.bundle_id)} ${this.esc(b.item_code)}: ${this.num(b.pieces)} pcs`).join("<br>");
 				const locked = (l.work_orders || []).some((w) => w.docstatus === 1);
-				const can = l.can_scan && !locked;
-				const done_btn = l.complete_wo ? `<button class="btn btn-success btn-sm vs-complete" data-p="${i}" data-l="${j}">${__("Kaam Mukammal")}</button>` : "";
-				return `<div class="vs-line ${can ? "" : "vs-off"}">
+				const can = l.can_scan && !locked && p.status !== "Completed";
+				const done_btn = l.complete_wo ? `<button class="btn btn-success btn-sm vs-complete" data-p="${i}" data-l="${j}">${__("Kaam ho gaya?")}</button>` : "";
+				return `<div class="vs-line ${can || done_btn ? "" : "vs-off"}">
 					<div class="vs-line-txt">${l.text.map((t) => this.esc(t)).join("<br>") || this.esc(l.item_code)}</div>
-					<div class="vs-line-meta">${this.esc(l.item_code)} &middot; ${this.num(l.qty)} ${this.esc(l.uom)}${wo ? ` &middot; WO: ${wo}` : ""}</div>
+					<div class="vs-line-meta">${this.esc(l.item_code)} &middot; ${this.num(l.qty)} ${this.esc(l.uom)}${wo ? ` &middot; WO: ${wo}` : ""}
+						${l.has_bom ? ` &middot; ${__("Kaam")}: ${this.num(l.produced)} &middot; ${__("Deliver")}: ${this.num(l.delivered)}` : ""}</div>
 					${used ? `<div class="vs-line-used">${__("Ab tak dala")}:<br>${used}</div>` : ""}
-					<div class="vs-btns">${can ? `<button class="btn btn-primary btn-sm vs-pick-line" data-p="${i}" data-l="${j}">${__("Is kaam ke liye scan karein")}</button>` : ""}
+					<div class="vs-btns">${can ? `<button class="btn btn-primary btn-sm vs-pick-line" data-p="${i}" data-l="${j}">${__("Maal add (scan)")}</button>` : ""}
 						${done_btn}</div>
-					${!can && !done_btn ? `<div class="vs-muted">${locked ? __("Work Order submit ho chuka") : (l.can_scan ? "" : __("Is line ka Work Order nahi banta (sheet / saman)"))}</div>` : ""}
+					${!can && !done_btn ? `<div class="vs-muted">${locked ? (l.work_done ? __("Kaam mukammal") : __("Work Order submit ho chuka")) : (l.can_scan ? "" : __("Is line ka Work Order nahi banta (sheet / saman)"))}</div>` : ""}
 				</div>`;
 			}).join("");
-			return `<div class="vs-card">
-				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span></div>
+			const gate = p.delivery_gate;
+			const dbtn = !p.can_deliver ? ""
+				: gate === "requested" ? `<button class="btn btn-default btn-sm" disabled>⏳ ${__("Delivery: ijazat ka intezar")}</button>`
+				: gate === "need" ? `<button class="btn btn-warning btn-sm vs-askdel" data-p="${i}">${__("Delivery ho gayi?")}</button>`
+				: `<button class="btn btn-primary btn-sm vs-deliver" data-p="${i}">${__("Delivery ho gayi?")}${gate === "approved" ? " (" + __("ijazat mil gayi") + ")" : ""}</button>`;
+			const bills = owner ? (p.draft_bills || []) : [];
+			const bbtn = owner && (p.unbilled || []).length
+				? (bills.length ? bills.map((b) => `<button class="btn btn-info btn-sm vs-billsub" data-p="${i}" data-b="${this.esc(b.name)}" data-t="${flt(b.rounded_total || b.grand_total)}">${__("Bill submit")} ${format_currency(b.rounded_total || b.grand_total)}</button>`).join(" ")
+					: `<span class="vs-warn-txt">${__("Bill nahi bana")}: ${p.unbilled.map((n) => `<a href="/app/sales-order/${encodeURIComponent(n)}">${this.esc(n)}</a>`).join(", ")}</span>`)
+				: "";
+			const cbtn = p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>` : "";
+			return `<div class="vs-card${p.status === "Completed" ? " vs-card-done" : ""}">
+				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span>
+					${p.status === "Completed" ? `<span class="indicator-pill green">${__("Complete")}</span>` : ""}</div>
 				<div class="vs-muted">${this.esc(p.project)} &middot; ${this.esc(p.project_name)} &middot; ${frappe.datetime.str_to_user(p.date)}</div>
+				${this.steps_html(p)}
+				${this.money_html(p)}
+				${(p.warnings || []).map((w) => `<div class="vs-warn-txt">⚠ ${this.esc(w)}</div>`).join("")}
 				${lines}
-				${p.can_deliver || p.can_close ? `<div class="vs-line vs-btns">
-					${p.can_deliver ? `<button class="btn btn-default btn-sm vs-deliver" data-p="${i}">${__("Deliver")}</button>` : ""}
-					${p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>` : ""}</div>` : ""}</div>`;
+				${dbtn || bbtn || cbtn ? `<div class="vs-line vs-btns">${dbtn} ${bbtn} ${cbtn}</div>` : ""}</div>`;
 		}).join(""));
 		$list.find(".vs-complete").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
@@ -127,14 +157,95 @@ class VeneerScan {
 			this.view = "deliver";
 			this.render();
 		});
+		$list.find(".vs-askdel").on("click", (e) => {
+			const p = rows[cint($(e.currentTarget).attr("data-p"))];
+			frappe.confirm(`<b>${__("Is project ke paise baqi hain.")}</b><br>${__("Deliver karne ke liye owner ki ijazat chahiye. Ijazat maangein?")}`, () =>
+				frappe.call({ method: VS_API + "request_delivery", args: { project: p.project }, freeze: true }).then((r) => {
+					if (!r.message) return;
+					frappe.show_alert({ message: __("Owner se ijazat maang li. Jawab aane par notification aayegi."), indicator: "orange" }, 6);
+					if (reload) reload();
+				}));
+		});
+		$list.find(".vs-billsub").on("click", (e) => {
+			const name = $(e.currentTarget).attr("data-b"), tot = flt($(e.currentTarget).attr("data-t"));
+			frappe.confirm(__("Bill {0} poori raqam {1} par submit hoga. Pakka?", [name, format_currency(tot)]), () =>
+				frappe.call({ method: VS_API + "submit_project_bill", args: { invoice: name }, freeze: true }).then((r) => {
+					if (!r.message) return;
+					frappe.show_alert({ message: __("Bill {0} submit ho gaya. Baqi: {1}", [r.message.name, format_currency(r.message.outstanding)]), indicator: "green" }, 6);
+					if (reload) reload();
+				}));
+		});
 		$list.find(".vs-pick-line").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
 			const l = p.lines[cint($(e.currentTarget).attr("data-l"))];
+			this.mode = "project";
 			this.target = Object.assign({}, p, { line: l });
 			this.lines = [];
 			this.view = "scan";
 			this.render();
 		});
+	}
+
+	// ------------------------------------------------------------ projects history
+	view_phist() {
+		const owner = frappe.user.has_role("System Manager");
+		this.phist = this.phist || { txt: "", show: "all" };
+		const chips = [["all", __("Sab")], ["open", __("Chal rahe")], ["delivery", __("Delivery baqi")], ["complete", __("Complete")]]
+			.concat(owner ? [["due", __("Paise baqi")]] : []);
+		this.$root.html(`
+			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Projects History")}</b></div>
+			<input type="search" class="form-control vs-search" placeholder="${__("Naam, phone ya project no.")}" value="${this.esc(this.phist.txt)}">
+			<div class="vs-chips">${chips.map(([k, l]) => `<button class="btn btn-xs ${this.phist.show === k ? "btn-primary" : "btn-default"} vs-chip" data-k="${k}">${l}</button>`).join("")}</div>
+			<div class="vs-list"><div class="vs-muted">${__("Load ho raha hai...")}</div></div>
+			<button class="btn btn-default vs-more" style="width:100%;display:none">${__("Aur dikhayein")}</button>`);
+		this.$root.find(".vs-back").on("click", () => { this.view = "home"; this.render(); });
+		const $s = this.$root.find(".vs-search");
+		let t = null;
+		$s.on("input", () => { clearTimeout(t); t = setTimeout(() => { this.phist.txt = $s.val(); this.load_phist(true); }, 350); });
+		this.$root.find(".vs-chip").on("click", (e) => { this.phist.show = $(e.currentTarget).attr("data-k"); this.render(); });
+		this.$root.find(".vs-more").on("click", () => this.load_phist(false));
+		this.load_phist(true);
+	}
+
+	load_phist(fresh) {
+		const st = this.phist;
+		if (fresh) { st.rows = []; st.next = 0; }
+		const $list = this.$root.find(".vs-list"), $more = this.$root.find(".vs-more");
+		$more.prop("disabled", true);
+		frappe.call({ method: VS_API + "projects_history", args: { txt: st.txt, show: st.show, start: st.next || 0 } }).then((r) => {
+			const m = r.message || {};
+			st.rows = (st.rows || []).concat(m.rows || []);
+			st.next = m.next;
+			$more.toggle(m.next != null).prop("disabled", false);
+			if (!st.rows.length) { $list.html(`<div class="vs-muted">${__("Kuch nahi mila.")}</div>`); return; }
+			$list.html(st.rows.map((p, i) => `<div class="vs-card vs-tap vs-pcard${p.status === "Completed" ? " vs-card-done" : ""}" data-i="${i}">
+				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span>
+					${p.status === "Completed" ? `<span class="indicator-pill green">${__("Complete")}</span>` : ""}</div>
+				<div class="vs-muted">${this.esc(p.project)} &middot; ${this.esc(p.project_name)} &middot; ${frappe.datetime.str_to_user(p.date)}</div>
+				${this.steps_html(p)}
+				${this.money_html(p)}
+				${(p.warnings || []).length ? `<div class="vs-warn-txt">⚠ ${__("{0} cheez(ein) adhoori", [p.warnings.length])}</div>` : ""}
+			</div>`).join(""));
+			$list.find(".vs-pcard").on("click", (e) => this.open_project(st.rows[cint($(e.currentTarget).attr("data-i"))].project));
+		});
+	}
+
+	open_project(project) {
+		frappe.call({ method: VS_API + "get_project", args: { project }, freeze: true }).then((r) => {
+			if (!r.message) return;
+			this.proj = r.message;
+			this.mode = "project";
+			this.view = "proj";
+			this.render();
+		});
+	}
+
+	view_proj() {
+		this.$root.html(`
+			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${this.esc(this.proj.project)}</b></div>
+			<div class="vs-list"></div>`);
+		this.$root.find(".vs-back").on("click", () => { this.view = "phist"; this.render(); });
+		this.render_projects(this.$root.find(".vs-list"), [this.proj], () => this.open_project(this.proj.project));
 	}
 
 	render_customers($list, rows) {
@@ -420,8 +531,8 @@ class VeneerScan {
 		this.$root.find(".vs-todeliver").on("click", () => this.reload_target_and_deliver());
 		this.$root.find(".vs-afterdeliver").on("click", () => {
 			const proj = this.target.project;
-			frappe.call({ method: VS_API + "open_projects", args: { txt: proj } }).then((x) => {
-				const p = (x.message || []).find((y) => y.project === proj);
+			frappe.call({ method: VS_API + "get_project", args: { project: proj } }).then((x) => {
+				const p = x.message;
 				if (!p || !p.can_close) { frappe.msgprint(__("Is project mein abhi kuch deliver ya mukammal hona baqi hai.")); return; }
 				this.close_project(p);
 			});
@@ -431,9 +542,14 @@ class VeneerScan {
 
 	reload_target_and_deliver() {
 		const proj = this.target.project;
-		frappe.call({ method: VS_API + "open_projects", args: { txt: proj } }).then((r) => {
-			const p = (r.message || []).find((x) => x.project === proj);
+		frappe.call({ method: VS_API + "get_project", args: { project: proj } }).then((r) => {
+			const p = r.message;
 			if (!p) { frappe.msgprint(__("Project nahi mila.")); return; }
+			if (p.delivery_gate === "need" || p.delivery_gate === "requested") {
+				frappe.msgprint(p.delivery_gate === "requested" ? __("Delivery ki ijazat ka intezar hai.")
+					: __("Is project ke paise baqi hain. Projects mein ja kar 'Delivery ho gayi?' se owner ki ijazat maangein."));
+				return;
+			}
 			this.target = p;
 			this.view = "deliver";
 			this.render();
@@ -441,10 +557,11 @@ class VeneerScan {
 	}
 
 	close_project(p) {
-		const due = flt(p.outstanding);
 		const stop = [];
-		if (due > 0.99) stop.push(__("Customer par is project ke abhi {0} baqi hain.", [format_currency(due)]));
-		if ((p.unbilled || []).length) stop.push(__("Bill (Sales Invoice) poora submit nahi hua: {0}", [p.unbilled.join(", ")]));
+		const owner = frappe.user.has_role("System Manager");
+		const due = p.money ? flt(p.money.due) : 0;
+		if (owner && due > 0.99) stop.push(__("Customer par is project ke abhi {0} baqi hain.", [format_currency(due)]));
+		if ((p.unbilled || []).length) stop.push(__("Bill (Sales Invoice) poora submit nahi hua: {0}", [p.unbilled.join(", ")]) + (owner ? "" : " " + __("(owner submit karenge)")));
 		if (stop.length) {
 			frappe.msgprint({ title: __("Project abhi Complete nahi ho sakta"), indicator: "red", message: stop.join("<br>") });
 			return;
@@ -550,11 +667,18 @@ class VeneerScan {
 	load_pending() {
 		frappe.call({ method: VS_API + "pending_payments" }).then((r) => {
 			const m = r.message || {};
-			const rows = m.rows || [], rets = m.returns || [], old = m.old_drafts || [];
-			if (!rows.length && !rets.length && !old.length) return;
+			const rows = m.rows || [], rets = m.returns || [], old = m.old_drafts || [], dels = m.deliveries || [];
+			if (!rows.length && !rets.length && !old.length && !dels.length) return;
 			const people = Object.entries(m.cash_by_person || {});
 			const refund_txt = { cash: __("cash wapis diye"), credit: __("khate mein credit"), bill: __("bill se kam") };
-			let html = "";
+			let html = dels.length ? `<div class="vs-card vs-pend"><b>🚚 ${__("Delivery ki ijazat")}</b>
+				${dels.map((x, i) => `<div class="vs-prow">
+					<div><b>${this.esc(x.party)}</b> &middot; ${this.esc(x.project)}</div>
+					<div class="vs-muted"><small>${this.esc(x.by)} &middot; ${frappe.datetime.str_to_user(x.date)} &middot; ${__("Baqi")}: <b>${format_currency(x.due)}</b></small></div>
+					<div class="vs-btns" style="margin-top:4px">
+						<button class="btn btn-xs btn-success vs-dok" data-i="${i}">✓ ${__("Ijazat")}</button>
+						<button class="btn btn-xs btn-default vs-dno" data-i="${i}">✗ ${__("Nahi")}</button></div>
+				</div>`).join("")}</div>` : "";
 			if (rows.length || rets.length) {
 				const head = m.owner
 					? `<b>${__("Confirm ka intezar")}</b>${people.length ? `<div class="vs-muted">${people.map(([who, amt]) => `${this.esc(who)}: ${__("cash")} <b>${format_currency(amt)}</b>`).join(" &middot; ")}</div>` : ""}`
@@ -586,6 +710,13 @@ class VeneerScan {
 					<div class="vs-muted"><small>${__("Bill submit karein ya delete karein, tab pieces dobara mil jayenge.")}</small></div></div>`;
 			}
 			this.$root.find(".vs-cash").html(html);
+			this.$root.find(".vs-dok, .vs-dno").on("click", (e) => {
+				const x = dels[cint($(e.currentTarget).attr("data-i"))];
+				const allow = $(e.currentTarget).hasClass("vs-dok") ? 1 : 0;
+				frappe.call({ method: VS_API + "answer_delivery", args: { todo: x.todo, allow }, freeze: true }).then((rr) => {
+					if (rr.message) { frappe.show_alert({ message: allow ? __("Ijazat de di") : __("Ijazat nahi di"), indicator: allow ? "green" : "orange" }, 4); this.render(); }
+				});
+			});
 			this.$root.find(".vs-pok").on("click", (e) => {
 				const x = rows[cint($(e.currentTarget).attr("data-i"))];
 				frappe.confirm(__("{0} confirm karein?", [this.pay_label(x)]), () =>
@@ -1051,6 +1182,8 @@ class VeneerScan {
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Deliver")}</b></div>
 			<div class="vs-target vs-blue-bg"><div><b>${this.esc(t.customer_name)}</b> <span>${this.esc(t.customer)}</span></div>
 				<div>${this.esc(t.project)} &middot; ${this.esc(t.project_name)}</div></div>
+			${t.money && t.money.due > 0.99 ? `<div class="vs-warn">${__("Is project par abhi {0} baqi hain.", [format_currency(t.money.due)])}</div>` : ""}
+			${t.delivery_gate === "approved" ? `<div class="vs-muted">✓ ${__("Owner ne is delivery ki ijazat di hai.")}</div>` : ""}
 			<div class="vs-sub">${__("Kaun si cheezein deliver karni hain?")}</div>
 			${lines.map((l, i) => `<label class="vs-card vs-dl">
 				<input type="checkbox" class="vs-dchk" data-i="${i}" checked>
@@ -1060,22 +1193,16 @@ class VeneerScan {
 					? `<br><span class="vs-warn-txt">${__("Is ka kaam abhi mukammal nahi hua")}</span>` : ""}</span></label>`).join("")
 				|| `<div class="vs-muted">${__("Deliver karne ke liye kuch nahi bacha.")}</div>`}
 			${lines.length ? `<button class="btn vs-big vs-blue vs-dgo">${__("Confirm: Deliver")}<small>${__("Delivery Note ban kar submit hogi")}</small></button>` : ""}`);
-		this.$root.find(".vs-back").on("click", () => { this.view = "pick"; this.mode = "project"; this.render(); });
+		this.$root.find(".vs-back").on("click", () => { this.view = this.proj && this.proj.project === t.project ? "proj" : "pick"; this.mode = "project"; this.render(); });
 		this.$root.find(".vs-dgo").on("click", () => {
 			const chosen = [];
 			this.$root.find(".vs-dchk:checked").each((_, el) => chosen.push(lines[cint($(el).attr("data-i"))]));
 			if (!chosen.length) { frappe.msgprint(__("Kam az kam ek cheez chunein.")); return; }
-			const by_so = {};
-			chosen.forEach((l) => (by_so[l.so] = by_so[l.so] || []).push(l.so_item));
 			frappe.confirm(__("{0} cheezein deliver hongi. Pakka?", [chosen.length]), async () => {
-				const made = [];
-				for (const so of Object.keys(by_so)) {
-					const r = await frappe.call({ method: VS_API + "deliver", args: { sales_order: so, so_items: JSON.stringify(by_so[so]) },
-						freeze: true, freeze_message: __("Delivery Note ban rahi hai...") });
-					if (r && r.message) made.push(r.message.name);
-				}
-				if (!made.length) return;
-				this.result = { doctype: "Delivery Note", name: made[0], others: made.slice(1), kind: "deliver" };
+				const r = await frappe.call({ method: VS_API + "deliver_project", args: { project: t.project, so_items: JSON.stringify(chosen.map((l) => l.so_item)) },
+					freeze: true, freeze_message: __("Delivery Note ban rahi hai...") });
+				if (!r || !r.message) return;
+				this.result = Object.assign({ kind: "deliver" }, r.message);
 				this.view = "done";
 				this.render();
 			});
@@ -1118,6 +1245,15 @@ class VeneerScan {
 			.vs-btns { display: flex; gap: 8px; flex-wrap: wrap; }
 			.vs-hline { font-size: 13px; margin-top: 3px; }
 			.vs-pend { border-color: #f0ad4e; }
+			.vs-steps { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+			.vs-step { font-size: 12px; padding: 2px 8px; border-radius: 12px; background: #f0f2f5; color: #6c7680; border: 1px solid transparent; }
+			.vs-st-done { background: #e4f5e9; color: #1f7a3d; }
+			.vs-st-part { background: #fff4d6; color: #8a6100; }
+			.vs-st-warn { background: #fde8e8; color: #b42318; }
+			.vs-next { border-color: #2f80ed; font-weight: 700; color: #1d4ed8; }
+			.vs-money { font-size: 13px; margin: 4px 0; }
+			.vs-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+			.vs-card-done { opacity: .85; }
 			.vs-ocrbox { background: var(--subtle-fg, #f4f5f6); border: 1px dashed #8d99a6; border-radius: 8px; padding: 8px 10px; margin-top: 6px; font-size: 13px; }
 			.vs-card-ret { border-left: 5px solid #e03636; }
 			.vs-retpill { font-weight: 700; }
