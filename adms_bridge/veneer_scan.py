@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.22): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.23): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -1226,7 +1226,7 @@ def submit_bill(invoice, rates):
 
 
 @frappe.whitelist()
-def record_payment(invoice, mode, amount, discount=0, reference=None, image=None):
+def record_payment(invoice, mode, amount, discount=0, reference=None, image=None, posting_date=None):
 	"""Payment against a submitted veneer bill. The owner's is booked at once; anyone else's waits as a draft
 	until the owner confirms it (cash: when he gets the cash; online: after checking the bank)."""
 	_check_role()
@@ -1250,16 +1250,21 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		if dup:
 			frappe.throw(_("Ye Reference ID pehle hi ek payment mein lagi hai: {0}").format(dup))
 		paid_to, mop = BANK_ACCOUNT, ("Wire Transfer" if frappe.db.exists("Mode of Payment", "Wire Transfer") else None)
+		# bank entries go on the slip's own date, so the bank statement matches day by day
+		on = frappe.utils.getdate(posting_date) if posting_date else frappe.utils.getdate(nowdate())
+		if on > frappe.utils.getdate(nowdate()):
+			frappe.throw(_("Slip ki date aage ki nahi ho sakti."))
 	elif mode == "cash":
 		paid_to, mop = MAIN_CASH, "Cash"
+		on = frappe.utils.getdate(nowdate())
 	else:
 		frappe.throw(_("Cash ya Online chunein."))
 	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
 	pe = frappe.get_doc({
-		"doctype": "Payment Entry", "payment_type": "Receive", "company": si.company, "posting_date": nowdate(),
+		"doctype": "Payment Entry", "payment_type": "Receive", "company": si.company, "posting_date": on,
 		"mode_of_payment": mop, "party_type": "Customer", "party": si.customer,
 		"paid_from": si.debit_to, "paid_to": paid_to, "paid_amount": amount, "received_amount": amount,
-		"reference_no": reference or None, "reference_date": nowdate() if reference else None, "cost_center": cc,
+		"reference_no": reference or None, "reference_date": on if reference else None, "cost_center": cc,
 		"custom_remarks": 1,  # keep the tag: ERPNext rewrites remarks otherwise
 		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}".format(SCAN_TAG, mode.title(), si.name,
 			si.customer_name, _user_label(frappe.session.user)),
