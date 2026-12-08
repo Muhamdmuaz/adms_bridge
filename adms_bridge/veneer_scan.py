@@ -97,7 +97,7 @@ def _bundle_info(code, exclude=None):
 		"Batch",
 		bid,
 		["name", "item", "disabled", "custom_bundle_no", "custom_length_in", "custom_width_in",
-			"custom_pieces", "custom_piece_sqft", "manufacturing_date"],
+			"custom_pieces", "custom_piece_sqft", "manufacturing_date", "custom_bill_length_in", "custom_bill_width_in"],
 		as_dict=True,
 	)
 	if not b:
@@ -113,6 +113,11 @@ def _bundle_info(code, exclude=None):
 	warehouse = None
 	if stock:
 		warehouse = sorted(stock.items(), key=lambda kv: (kv[0] != "Veneer Department - UTPL", -kv[1]))[0][0]
+	# customer size: what the bill shows for this bundle; blank = the real size
+	BL = flt(b.custom_bill_length_in, 3) or flt(b.custom_length_in, 3)
+	BW = flt(b.custom_bill_width_in, 3) or flt(b.custom_width_in, 3)
+	has_bill = bool(flt(b.custom_bill_length_in) or flt(b.custom_bill_width_in)) and (
+		BL != flt(b.custom_length_in, 3) or BW != flt(b.custom_width_in, 3))
 	return frappe._dict(
 		bundle_id=b.name,
 		item_code=b.item,
@@ -122,6 +127,9 @@ def _bundle_info(code, exclude=None):
 		L=flt(b.custom_length_in, 3),
 		W=flt(b.custom_width_in, 3),
 		psq=psq,
+		BL=BL if has_bill else 0,
+		BW=BW if has_bill else 0,
+		bpsq=flt(BL * BW / 144, 4) if has_bill else 0,
 		total_pieces=flt(b.custom_pieces),
 		stock_sqft=stock_sqft,
 		reserved=reserved,
@@ -565,6 +573,8 @@ def _clean_lines(lines, exclude=None):
 			# the last line of a bundle takes the remainder so the bundle's total comes out exact
 			line.sqft = flt(total_sqft - given, 3) if k == len(mine) - 1 else flt(r.pieces * flt(info.psq), 3)
 			given += line.sqft
+			# the customer is billed by the bundle's customer size (stock still gives out the real SQFT)
+			line.bill_sqft = flt(r.pieces * flt(info.BL) * flt(info.BW) / 144, 3) if flt(info.bpsq) else 0
 			out.append(line)
 	return out
 
@@ -614,6 +624,16 @@ def _save_sale(customer, lines):
 				wood, p.L, p.W, p.pieces, p.sqft
 			),
 		}
+		if p.bill_sqft and not p.strips:
+			# customer size: the bill shows it in Sq.Ft, stock gives out the real SQFT (conversion factor)
+			row.update({
+				"qty": p.bill_sqft,
+				"uom": BILL_UOM,
+				"conversion_factor": flt(p.sqft / p.bill_sqft, 9),
+				"description": '<div class="ql-editor read-mode"><p>{0}</p><p>{1:g} x {2:g} x {3:g} = {4:g}</p></div>'.format(
+					wood, p.BL, p.BW, p.pieces, p.bill_sqft
+				),
+			})
 		if p.strips:
 			# billed per running foot; stock still gives out the full pieces that were cut
 			st = p.strips
@@ -629,7 +649,7 @@ def _save_sale(customer, lines):
 			row["cost_center"] = VENEER_CC
 		si.append("items", row)
 	si.insert()
-	return {"doctype": "Sales Invoice", "name": si.name, "lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft")) for p in picks]}
+	return {"doctype": "Sales Invoice", "name": si.name, "lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft"), p.bill_sqft or None) for p in picks]}
 
 
 def _waste_available():
@@ -1043,8 +1063,12 @@ def _is_project_sale(si):
 
 
 def _is_cut_row(row):
-	"""Strips sold per running foot (clapper cut) are cut pieces: they never come back."""
-	return (row.get("uom") or "") != (row.get("stock_uom") or row.get("uom") or "") or (row.get("uom") or "").upper() == "RFT"
+	"""Strips sold per running foot (clapper cut) are cut pieces: they never come back. A row billed by the
+	bundle's customer size (Sq.Ft) is whole pieces."""
+	uom = row.get("uom") or ""
+	if uom == BILL_UOM:
+		return False
+	return uom != (row.get("stock_uom") or uom) or uom.upper() == "RFT"
 
 
 def _returned(invoice):
@@ -1417,6 +1441,7 @@ MAIN_CASH = "Cash - UTPL"
 BANK_ACCOUNT = "3440301000003202 - AUM Trading - UTPL"
 DISCOUNT_ACCOUNT = "Discount Account - UTPL"
 SCAN_TAG = "[Veneer Scan]"
+BILL_UOM = "Sq.Ft"  # unit of a bill row priced by the bundle's customer size (stock stays in SQFT)
 
 
 def _is_owner():

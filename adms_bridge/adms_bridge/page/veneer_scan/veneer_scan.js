@@ -437,9 +437,9 @@ class VeneerScan {
 			<tbody>${this.lines.map((l, i) => `<tr>
 				<td>${l.waste ? `<b>${__("Waste")}</b>` : `<b>#${this.esc(l.info.bundle_no || "-")}</b><br><small>${this.esc(l.info.bundle_id)}</small>`}</td>
 				<td>${this.esc(l.info.item_name)}${l.strips ? `<br><b>${__("Strips")}</b>: ${this.esc(l.strips.sl)} x ${this.esc(l.strips.sw)} x ${l.strips.sc} = ${this.num(l.strips.rft)} RFT` : ""}${l.warn ? `<br><span class="vs-warn-txt">${this.esc(l.warn)}</span>` : ""}</td>
-				<td>${l.info.L} x ${l.info.W}</td>
+				<td>${l.info.L} x ${l.info.W}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${l.info.BL} x ${l.info.BW}</small>` : ""}</td>
 				<td class="text-right">${this.num(l.pieces)}</td>
-				<td class="text-right">${this.num(l.sqft)}</td>
+				<td class="text-right">${this.num(l.sqft)}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${this.num(this.bill_sqft(l))}</small>` : ""}</td>
 				${editable ? `<td>${l.waste ? "" : `<button class="btn btn-xs btn-default vs-edit" data-i="${i}">${__("Badlein")}</button>`}
 					<button class="btn btn-xs btn-danger vs-del" data-i="${i}">&times;</button></td>` : ""}</tr>`).join("")}</tbody></table>`;
 	}
@@ -487,7 +487,7 @@ class VeneerScan {
 		const d = new frappe.ui.Dialog({ title: __("Bundle #{0}: {1} bundles", [code.replace(/^#/, ""), rows.length]), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
 		d.fields_dict.h.$wrapper.html(`${rows.map((b, i) => `<div class="vs-card vs-pickb" data-i="${i}" style="cursor:pointer">
 				<div><b>#${this.esc(b.bundle_no)}</b> &middot; <b>${this.esc(b.item_name)}</b></div>
-				<div>${__("Size")}: <b>${b.L} x ${b.W}</b> in &middot; ${this.num(b.avail_pieces)} / ${this.num(b.total_pieces)} pcs ${__("baqi")}
+				<div>${__("Size")}: <b>${b.L} x ${b.W}</b> in${flt(b.bpsq) ? ` <span class="vs-bill">(${__("Bill")}: ${b.BL} x ${b.BW})</span>` : ""} &middot; ${this.num(b.avail_pieces)} / ${this.num(b.total_pieces)} pcs ${__("baqi")}
 					${b.reserved_sqft ? ` <span class="vs-warn-txt">(${__("kuch reserved")})</span>` : ""}</div>
 				<div class="vs-muted"><small>ID ${this.esc(b.bundle_id)}${b.date ? ` &middot; ${frappe.datetime.str_to_user(b.date)}` : ""}</small></div>
 			</div>`).join("")}
@@ -561,6 +561,7 @@ class VeneerScan {
 		d.fields_dict.info.$wrapper.html(`<div class="vs-binfo">
 			<div class="vs-bwood">${this.esc(info.item_name)}</div>
 			<div>${__("Size")}: <b>${info.L} x ${info.W}</b> &middot; ${__("1 piece")} = ${this.num(info.psq)} sqft</div>
+			${flt(info.bpsq) && this.mode === "sale" ? `<div class="vs-bill">${__("Customer size (bill par)")}: <b>${info.BL} x ${info.BW}</b> &middot; ${__("1 piece")} = ${this.num(info.bpsq)} sqft</div>` : ""}
 			<div>${__("Bache pieces")}: <b class="vs-left">${left}</b> (${this.num(flt(info.avail_sqft) - others * flt(info.psq))} sqft)
 				&middot; ${__("Kahan")}: ${this.esc((info.warehouse || "").replace(" - UTPL", ""))}</div>
 			${res ? `<div class="vs-muted">${__("Pehle se reserve")}:<br>${res}</div>` : ""}
@@ -571,7 +572,9 @@ class VeneerScan {
 		d.fields_dict.info.$wrapper.find(".vs-bhist").on("click", () => this.show_bundle_history(info.bundle_id));
 		const calc = () => {
 			const pcs = flt(d.get_value("pieces"));
-			d.fields_dict.calc.$wrapper.html(pcs ? `<div class="vs-calc">${pcs} pcs = <b>${this.num(this.sqft_of(info, pcs, left))} sqft</b></div>` : "");
+			const bill = flt(info.bpsq) && this.mode === "sale" ? flt((pcs * flt(info.BL) * flt(info.BW)) / 144, 3) : 0;
+			d.fields_dict.calc.$wrapper.html(pcs ? `<div class="vs-calc">${pcs} pcs = <b>${this.num(this.sqft_of(info, pcs, left))} sqft</b>
+				${bill ? `<br><span class="vs-bill">${__("Bill par")}: <b>${this.num(bill)} sqft</b> (${info.BL} x ${info.BW})</span>` : ""}</div>` : "");
 		};
 		d.fields_dict.pieces.$input.attr("inputmode", "decimal").on("input", calc);
 		const scalc = () => {
@@ -595,6 +598,12 @@ class VeneerScan {
 		return sl > 0 && sc > 0 ? flt((sc * sl) / 12, 3) : 0;
 	}
 
+	bill_sqft(l) {
+		// sale lines of a bundle with a customer size: the SQFT the customer is billed (stock gives the real SQFT)
+		if (this.mode !== "sale" || l.waste || l.strips || !flt((l.info || {}).bpsq)) return 0;
+		return flt(flt(l.pieces) * flt(l.info.BL) * flt(l.info.BW) / 144, 3);
+	}
+
 	sqft_of(info, pcs, left) {
 		if (!pcs) return 0;
 		if (pcs >= left - 0.05 && Math.abs(left - flt(info.avail_pieces)) < 0.05) return flt(info.avail_sqft, 3);
@@ -615,6 +624,7 @@ class VeneerScan {
 			<div class="vs-sub">${where}</div>
 			${this.lines_table(false)}
 			<div class="vs-total">${__("Total")}: ${this.lines.length} ${__("bundles")} &middot; ${this.num(tot)} sqft</div>
+			${this.lines.some((l) => this.bill_sqft(l)) ? `<div class="vs-sub vs-bill">${__("Customer size wale bundles bill par apne size se lagenge; stock se asal sqft niklegi.")}</div>` : ""}
 			${warn ? `<div class="vs-warn">${__("Kuch bundles ki lakri project se nahi milti. Dobara dekh lein.")}</div>` : ""}
 			<button class="btn vs-big vs-blue vs-go">${__("Confirm")}</button>`);
 		this.$root.find(".vs-back").on("click", () => { this.view = "scan"; this.render(); });
@@ -1431,6 +1441,7 @@ class VeneerScan {
 			.vs-wsq { min-width: 54px; text-align: right; font-weight: 600; }
 			.vs-dl { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
 			.vs-dl input { margin-top: 4px; transform: scale(1.3); }
+			.vs-bill { color: #8a4b00; }
 			.vs-pc { --vs-tone: #64748b; --vs-tint: rgba(100,116,139,.10); border: 1px solid var(--border-color); border-left: 7px solid var(--vs-tone);
 				border-radius: 12px; margin: 0 0 22px; background: var(--card-bg); box-shadow: 0 2px 8px rgba(0,0,0,.10); overflow: hidden; }
 			.vs-pc-head { background: var(--vs-tint); padding: 10px 12px 9px; border-bottom: 2px solid var(--vs-tone); }
