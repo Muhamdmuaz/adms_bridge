@@ -95,6 +95,33 @@ class VeneerScan {
 		return `<div class="vs-steps">${(p.steps || []).map((s) => `<span class="vs-step vs-st-${s.state}${s.key === p.next ? " vs-next" : ""}">${icon[s.state] || "○"} ${this.esc(s.label)}</span>`).join("")}</div>`;
 	}
 
+	proj_status(p) {
+		// one clear status per project, from its next pending step
+		if (p.status === "Completed") return { tone: "done", label: "✓ " + __("Complete") };
+		const st = {};
+		(p.steps || []).forEach((x) => { st[x.key] = x.state; });
+		const map = {
+			maal: ["new", __("Maal baqi")],
+			kaam: st.kaam === "warn" ? ["warn", __("Kaam: masla")] : ["work", __("Kaam chal raha")],
+			delivery: ["deliv", st.delivery === "part" ? __("Delivery adhoori") : __("Delivery baqi")],
+			bill: ["bill", __("Bill baqi")],
+			paise: ["due", __("Paise baqi")],
+			complete: ["close", __("Complete karna baqi")],
+		};
+		const m = map[p.next] || ["work", __("Chal raha")];
+		return { tone: m[0], label: m[1] };
+	}
+
+	proj_head(p) {
+		const s = this.proj_status(p);
+		const pname = p.project_name && p.project_name !== p.customer_name ? ` &middot; ${this.esc(p.project_name)}` : "";
+		const cid = p.customer && p.customer !== p.customer_name ? ` &middot; ${this.esc(p.customer)}` : "";
+		return `<div class="vs-pc-head">
+			<div class="vs-pc-top"><div class="vs-pc-name">${this.esc(p.customer_name || p.customer)}</div><span class="vs-pc-badge">${s.label}</span></div>
+			<div class="vs-pc-sub"><span class="vs-pc-no">${this.esc(p.project)}</span>${pname} &middot; ${frappe.datetime.str_to_user(p.date)}${cid}</div>
+		</div>`;
+	}
+
 	money_html(p) {
 		const m = p.money;
 		if (!m) return "";
@@ -140,16 +167,19 @@ class VeneerScan {
 					${pool.some((l) => (l.bundles || []).length) ? `<button class="btn btn-success btn-sm vs-alldone" data-p="${i}">${__("Kaam ho gaya (poora project)")}</button>` : ""}</div></div>` : "";
 			const pbtn = owner && p.money && p.money.due > 0.99 ? `<button class="btn btn-success btn-sm vs-ppay" data-p="${i}">💰 ${__("Payment")}</button>
 				<button class="btn btn-default btn-sm vs-pdisc" data-p="${i}">🏷️ ${__("Discount")}</button>` : "";
-			return `<div class="vs-card${p.status === "Completed" ? " vs-card-done" : ""}">
-				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span>
-					${p.status === "Completed" ? `<span class="indicator-pill green">${__("Complete")}</span>` : ""}</div>
-				<div class="vs-muted">${this.esc(p.project)} &middot; ${this.esc(p.project_name)} &middot; ${frappe.datetime.str_to_user(p.date)}</div>
-				${this.steps_html(p)}
-				${this.money_html(p)}
-				${(p.warnings || []).map((w) => `<div class="vs-warn-txt">⚠ ${this.esc(w)}</div>`).join("")}
-				${allbtn}
-				${lines}
-				${dbtn || bbtn || cbtn || pbtn ? `<div class="vs-line vs-btns">${pbtn} ${dbtn} ${bbtn} ${cbtn}</div>` : ""}</div>`;
+			const nl = (p.lines || []).length;
+			return `<div class="vs-pc vs-tone-${this.proj_status(p).tone}">
+				${this.proj_head(p)}
+				<div class="vs-pc-body">
+					${this.steps_html(p)}
+					${this.money_html(p)}
+					${(p.warnings || []).map((w) => `<div class="vs-warn-txt">⚠ ${this.esc(w)}</div>`).join("")}
+					${nl ? `<div class="vs-pc-lbl">${__("Kaam")} (${nl})</div>` : ""}
+					${allbtn}
+					${lines}
+				</div>
+				${dbtn || bbtn || cbtn || pbtn ? `<div class="vs-pc-foot vs-btns">${pbtn} ${dbtn} ${bbtn} ${cbtn}</div>` : ""}
+				<div class="vs-pc-end">${__("Project khatam")}: ${this.esc(p.customer_name || p.customer)} &middot; ${this.esc(p.project)}</div></div>`;
 		}).join(""));
 		$list.find(".vs-complete").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
@@ -301,13 +331,14 @@ class VeneerScan {
 			st.next = m.next;
 			$more.toggle(m.next != null).prop("disabled", false);
 			if (!st.rows.length) { $list.html(`<div class="vs-muted">${__("Kuch nahi mila.")}</div>`); return; }
-			$list.html(st.rows.map((p, i) => `<div class="vs-card vs-tap vs-pcard${p.status === "Completed" ? " vs-card-done" : ""}" data-i="${i}">
-				<div class="vs-card-head"><b>${this.esc(p.customer_name)}</b> <span class="vs-muted">${this.esc(p.customer)}</span>
-					${p.status === "Completed" ? `<span class="indicator-pill green">${__("Complete")}</span>` : ""}</div>
-				<div class="vs-muted">${this.esc(p.project)} &middot; ${this.esc(p.project_name)} &middot; ${frappe.datetime.str_to_user(p.date)}</div>
-				${this.steps_html(p)}
-				${this.money_html(p)}
-				${(p.warnings || []).length ? `<div class="vs-warn-txt">⚠ ${__("{0} cheez(ein) adhoori", [p.warnings.length])}</div>` : ""}
+			$list.html(st.rows.map((p, i) => `<div class="vs-pc vs-pc-tap vs-pcard vs-tone-${this.proj_status(p).tone}" data-i="${i}">
+				${this.proj_head(p)}
+				<div class="vs-pc-body">
+					${this.steps_html(p)}
+					${this.money_html(p)}
+					${(p.warnings || []).length ? `<div class="vs-warn-txt">⚠ ${__("{0} cheez(ein) adhoori", [p.warnings.length])}</div>` : ""}
+					<div class="vs-pc-open">${__("Kholein")} &rsaquo;</div>
+				</div>
 			</div>`).join(""));
 			$list.find(".vs-pcard").on("click", (e) => this.open_project(st.rows[cint($(e.currentTarget).attr("data-i"))].project));
 		});
@@ -1389,6 +1420,34 @@ class VeneerScan {
 			.vs-wsq { min-width: 54px; text-align: right; font-weight: 600; }
 			.vs-dl { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
 			.vs-dl input { margin-top: 4px; transform: scale(1.3); }
+			.vs-pc { --vs-tone: #64748b; --vs-tint: rgba(100,116,139,.10); border: 1px solid var(--border-color); border-left: 7px solid var(--vs-tone);
+				border-radius: 12px; margin: 0 0 22px; background: var(--card-bg); box-shadow: 0 2px 8px rgba(0,0,0,.10); overflow: hidden; }
+			.vs-pc-head { background: var(--vs-tint); padding: 10px 12px 9px; border-bottom: 2px solid var(--vs-tone); }
+			.vs-pc-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+			.vs-pc-name { font-size: 19px; font-weight: 800; line-height: 1.25; color: var(--heading-color, var(--text-color)); word-break: break-word; }
+			.vs-pc-badge { flex-shrink: 0; background: var(--vs-tone); color: #fff; font-size: 12px; font-weight: 700; padding: 3px 10px;
+				border-radius: 999px; white-space: nowrap; margin-top: 2px; }
+			.vs-pc-sub { font-size: 13px; color: var(--text-muted); margin-top: 4px; }
+			.vs-pc-no { font-weight: 700; color: var(--text-color); background: var(--card-bg); border: 1px solid var(--border-color);
+				border-radius: 6px; padding: 0 6px; font-size: 12px; }
+			.vs-pc-body { padding: 8px 12px 10px; }
+			.vs-pc-lbl { font-size: 12px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; margin: 10px 0 2px; }
+			.vs-pc .vs-line { border-top: none; background: var(--subtle-fg); border-left: 3px solid var(--vs-tone); border-radius: 8px; padding: 8px 10px; margin-top: 8px; }
+			.vs-pc .vs-line-used { background: var(--card-bg); }
+			.vs-pc .vs-pool { background: var(--vs-tint); }
+			.vs-pc-foot { padding: 10px 12px; border-top: 1px solid var(--border-color); background: var(--subtle-fg); }
+			.vs-pc-end { font-size: 11px; color: var(--text-muted); text-align: center; padding: 3px 8px; background: var(--vs-tint); border-top: 1px solid var(--border-color); }
+			.vs-pc-tap { cursor: pointer; } .vs-pc-tap:active { filter: brightness(.97); }
+			.vs-pc-open { text-align: right; font-size: 13px; font-weight: 700; color: var(--vs-tone); margin-top: 2px; }
+			.vs-tone-new { --vs-tone: #2f6fdb; --vs-tint: rgba(47,111,219,.10); }
+			.vs-tone-work { --vs-tone: #d97706; --vs-tint: rgba(217,119,6,.11); }
+			.vs-tone-warn { --vs-tone: #dc2626; --vs-tint: rgba(220,38,38,.10); }
+			.vs-tone-deliv { --vs-tone: #7c3aed; --vs-tint: rgba(124,58,237,.10); }
+			.vs-tone-bill { --vs-tone: #0891b2; --vs-tint: rgba(8,145,178,.10); }
+			.vs-tone-due { --vs-tone: #be123c; --vs-tint: rgba(190,18,60,.09); }
+			.vs-tone-close { --vs-tone: #0f766e; --vs-tint: rgba(15,118,110,.10); }
+			.vs-tone-done { --vs-tone: #16a34a; --vs-tint: rgba(22,163,74,.10); }
+			.vs-tone-done .vs-pc-body { opacity: .85; }
 		</style>`).appendTo("head");
 	}
 }

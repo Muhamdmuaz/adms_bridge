@@ -24,6 +24,9 @@ scheduler_events = {
 	],
 }
 
+# Desktop icons that point inside the site open in the same tab.
+app_include_js = ["/assets/adms_bridge/js/desk_icon_same_tab.js"]
+
 jinja = {
 	"methods": ["adms_bridge.veneer_scan.qr_svg"],
 }
