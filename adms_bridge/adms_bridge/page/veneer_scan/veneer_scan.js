@@ -946,7 +946,7 @@ class VeneerScan {
 				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(due)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div>
 				${adv ? `<div><small>${__("Bill abhi submit nahi hua: ye advance Sales Order mein lagega")}</small></div>` : ""}</div>
 			<label style="margin-top:10px">📷 ${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
-			<div class="vs-ocr">${ps.file ? `<div class="vs-muted"><small>📎 ${this.esc(ps.file.name || __("picture"))} ${__("lagi hui hai")}</small></div>` : ""}${this.ocr_html(ps.ocr, due)}</div>
+			<div class="vs-ocr"></div>
 			<div class="vs-btns" style="margin:10px 0">
 				<button class="btn ${!online ? "btn-primary" : "btn-default"} vs-pm" data-m="cash" style="flex:1">💵 ${__("Cash")}</button>
 				<button class="btn ${online ? "btn-primary" : "btn-default"} vs-pm" data-m="online" style="flex:1">🏦 ${__("Online Transfer")}</button></div>
@@ -977,21 +977,32 @@ class VeneerScan {
 		this.$root.find(".vs-pref").on("input", (e) => { ps.reference = $(e.currentTarget).val(); });
 		this.$root.find(".vs-pdate").on("change", (e) => { ps.date = $(e.currentTarget).val(); });
 		calc();
+		// picture is only attached on upload; reading the reference is a separate button
+		const show_ocr = () => {
+			const img = ps.file && (ps.file.type || "").startsWith("image/");
+			const $o = this.$root.find(".vs-ocr");
+			$o.html(`${ps.file ? `<div class="vs-muted"><small>📎 ${this.esc(ps.file.name || __("picture"))} ${__("lagi hui hai")}</small></div>` : ""}
+				${online && img ? `<button class="btn btn-default btn-sm vs-ocrgo" style="margin-top:6px">🔍 ${ps.ocr ? __("Dobara parho") : __("Reference parho (picture se)")}</button>` : ""}
+				${online && ps.file && !img ? `<div class="vs-muted"><small>${__("PDF se reference nahi parha jata, khud likh dein.")}</small></div>` : ""}
+				${this.ocr_html(ps.ocr, due)}`);
+			$o.find(".vs-ocrgo").on("click", () => {
+				$o.html(`<div class="vs-muted">⏳ ${__("Picture parh raha hai...")}</div>`);
+				this.read_slip(ps.file).then((o) => {
+					if (this.view !== "pay" || this.pay_state !== ps) return;
+					ps.ocr = o || { failed: true };
+					if (o && o.reference) { ps.reference = o.reference; }
+					if (o && o.date) ps.date = o.date;
+					if (o && o.amount && !ps.amt_touched && flt(o.amount) <= due + 0.99) { ps.amount = o.amount; ps.amt_touched = true; }
+					this.render();
+				});
+			});
+		};
+		show_ocr();
 		this.$root.find(".vs-pimg").on("change", (e) => {
 			const file = (e.currentTarget.files || [])[0];
 			if (!file) return;
 			ps.file = file; ps.ocr = null;
-			if (!file.type.startsWith("image/")) return;
-			this.$root.find(".vs-ocr").html(`<div class="vs-muted">⏳ ${__("Picture parh raha hai...")}</div>`);
-			this.read_slip(file).then((o) => {
-				if (this.view !== "pay" || this.pay_state !== ps) return;
-				ps.ocr = o || { failed: true };
-				if (o && o.reference) { ps.reference = o.reference; }
-				if (o && o.date) ps.date = o.date;
-				if (o && o.amount && !ps.amt_touched && flt(o.amount) <= due + 0.99) { ps.amount = o.amount; ps.amt_touched = true; }
-				if (o && o.strong && this.pay_mode !== "online") this.pay_mode = "online";  // a bank slip means online
-				this.render();
-			});
+			show_ocr();
 		});
 		this.$root.find(".vs-back").on("click", () => this.pay_done());
 		this.$root.find(".vs-pm").on("click", (e) => { this.pay_mode = $(e.currentTarget).attr("data-m"); this.render(); });
