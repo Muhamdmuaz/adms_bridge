@@ -1669,7 +1669,7 @@ def submit_bill(invoice, rates):
 
 
 @frappe.whitelist()
-def record_payment(invoice, mode, amount, discount=0, reference=None, image=None, posting_date=None):
+def record_payment(invoice, mode, amount, discount=0, reference=None, image=None, posting_date=None, extra_as=None):
 	"""Payment against a submitted veneer bill. The owner's is booked at once; anyone else's waits as a draft
 	until the owner confirms it (cash: when he gets the cash; online: after checking the bank)."""
 	_check_role()
@@ -1680,13 +1680,19 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 	due = flt(si.outstanding_amount) - _pending_total(si.name)
 	if amount <= 0 and discount <= 0:
 		frappe.throw(_("Amount likhein."))
-	# a customer may pay a little more than the bill: up to EXTRA_ROUND_LIMIT goes to Round Off (income),
-	# more stays on the customer's account as an advance (credit) for the next bill
+	# a customer may pay more than the bill. extra_as says where the extra goes:
+	# "round" = Round Off (income): the bill closes and the customer's ledger shows no difference;
+	# "credit" = stays on the customer's account as an advance for the next bill.
+	# Not chosen: up to EXTRA_ROUND_LIMIT rounds off, more stays as credit.
 	extra = flt(amount + discount - due, 2)
 	if extra > 0.99 and (discount > 0 or due <= 0.99):
 		frappe.throw(_("Amount + discount ({0}) baqi raqam ({1}) se zyada hai (pending payments bhi gine gaye hain).").format(
 			amount + discount, flt(due, 2)))
 	extra = extra if extra > 0.99 else 0
+	if not extra:
+		extra_as = ""
+	elif extra_as not in ("round", "credit"):
+		extra_as = "round" if extra <= EXTRA_ROUND_LIMIT else "credit"
 	reference = (reference or "").strip()
 	if amount <= 0:
 		return _discount_only(si, discount, image)
@@ -1717,12 +1723,12 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}{5}".format(SCAN_TAG, mode.title(), si.name,
 			si.customer_name, _user_label(frappe.session.user),
 			"" if not extra else (". Rs {0} bill se zyada aaye ({1})".format(frappe.utils.fmt_money(extra, precision=0),
-				"round off" if extra <= EXTRA_ROUND_LIMIT else "customer ke khate mein advance"))),
+				"round off" if extra_as == "round" else "customer ke khate mein advance"))),
 		"references": [{"reference_doctype": "Sales Invoice", "reference_name": si.name,
 			"allocated_amount": flt(amount + discount - extra, 2)}],
 		"deductions": [{"account": DISCOUNT_ACCOUNT, "cost_center": cc, "amount": discount, "description": "Discount"}] if discount else [],
 	})
-	if extra and extra <= EXTRA_ROUND_LIMIT:
+	if extra_as == "round":
 		ro = frappe.get_cached_value("Company", si.company, "round_off_account")
 		pe.append("deductions", {"account": ro, "cost_center": cc, "amount": -extra,
 			"description": "Rs {0} bill se zyada aaye".format(frappe.utils.fmt_money(extra, precision=0))})
@@ -1736,10 +1742,10 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		status = "pending"
 		_notify_owners(_("Confirm karein: {0} ne {1} Rs {2} liye{3} - {4} ({5})").format(
 			_user_label(frappe.session.user), "Cash" if mode == "cash" else "Online",
-			frappe.utils.fmt_money(amount, precision=0), (", discount Rs " + frappe.utils.fmt_money(discount, precision=0)) if discount else "",
+			frappe.utils.fmt_money(amount, precision=0), ((", discount Rs " + frappe.utils.fmt_money(discount, precision=0)) if discount else "")
+			+ ((", Rs {0} zyada ({1})".format(frappe.utils.fmt_money(extra, precision=0), "round off" if extra_as == "round" else "advance")) if extra else ""),
 			si.customer_name, si.name), "Payment Entry", pe.name)
-	return {"name": pe.name, "status": status, "extra": extra,
-		"extra_as": ("" if not extra else ("round" if extra <= EXTRA_ROUND_LIMIT else "credit")),
+	return {"name": pe.name, "status": status, "extra": extra, "extra_as": extra_as,
 		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
 
 

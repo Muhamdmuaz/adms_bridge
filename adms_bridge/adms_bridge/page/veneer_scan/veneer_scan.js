@@ -1000,7 +1000,7 @@ class VeneerScan {
 		const due = Math.max(flt(h.outstanding) - flt(h.pending_amount), 0);
 		this.pay_mode = this.pay_mode || "cash";
 		const ps = this.pay_state = this.pay_state && this.pay_state.bill === h.name ? this.pay_state
-			: { bill: h.name, amount: due, discount: "", reference: "", date: frappe.datetime.get_today(), amt_touched: false, file: null, ocr: null };
+			: { bill: h.name, amount: due, discount: "", reference: "", date: frappe.datetime.get_today(), amt_touched: false, file: null, ocr: null, extra_as: null };
 		const online = this.pay_mode === "online";
 		const adv = h.kind === "advance";
 		this.$root.html(`
@@ -1024,6 +1024,12 @@ class VeneerScan {
 			<div class="vs-total vs-pcalc"></div>
 			<button class="btn vs-big vs-blue vs-pgo">${__("Confirm: Payment")}</button>`);
 		const $amt = this.$root.find(".vs-pamt"), $dis = this.$root.find(".vs-pdis");
+		// money over the bill: Round off (income, the bill closes and the ledger shows no difference)
+		// or Advance (stays on the customer's account); until chosen, up to Rs 10 rounds off
+		const extra_as = (ex) => ps.extra_as || (ex <= 10 ? "round" : "credit");
+		const extra_txt = (ex) => extra_as(ex) === "round"
+			? __("{0} bill se zyada: round off mein jayenge, bill poora ho jayega", [format_currency(ex)])
+			: __("{0} bill se zyada: customer ke khate mein advance (credit) rahenge", [format_currency(ex)]);
 		const calc = () => {
 			ps.amount = $amt.val(); ps.discount = $dis.val();
 			const left = due - flt(ps.amount) - flt(ps.discount);
@@ -1032,10 +1038,12 @@ class VeneerScan {
 				? `${__("Is ke baad baqi")}: ${format_currency(left)}`
 				: !extra_ok
 					? `<span style="color:var(--red-600)">${__("Amount + discount baqi se {0} zyada hai", [format_currency(-left)])}</span>`
-					: `<span class="vs-bill">${-left <= 10
-						? __("{0} bill se zyada: round off mein jayenge, bill poora ho jayega", [format_currency(-left)])
-						: __("{0} bill se zyada: customer ke khate mein advance (credit) rahenge", [format_currency(-left)])}</span>`);
+					: `<div class="vs-btns" style="margin-bottom:6px">
+						<button class="btn btn-sm ${extra_as(-left) === "round" ? "btn-primary" : "btn-default"} vs-xas" data-x="round" style="flex:1">${__("Round off")}<br><small>${__("Ledger barabar")}</small></button>
+						<button class="btn btn-sm ${extra_as(-left) === "credit" ? "btn-primary" : "btn-default"} vs-xas" data-x="credit" style="flex:1">${__("Advance")}<br><small>${__("Customer ke khate mein")}</small></button></div>
+						<span class="vs-bill">${extra_txt(-left)}</span>`);
 		};
+		this.$root.find(".vs-pcalc").on("click", ".vs-xas", (e) => { ps.extra_as = $(e.currentTarget).attr("data-x"); calc(); });
 		$amt.on("input", () => { ps.amt_touched = true; calc(); });
 		$dis.on("input", () => {
 			// a discount lowers what is paid, it never adds on top
@@ -1086,16 +1094,15 @@ class VeneerScan {
 			const msg = amount > 0
 				? `${online ? __("Online") : __("Cash")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}${online ? `<br>Ref: <b>${this.esc(reference)}</b> &middot; ${frappe.datetime.str_to_user(posting_date)}` : ""}`
 				: `${__("Sirf discount")}: <b>${format_currency(discount)}</b> (${__("koi paisa nahi")})`;
-			const extra_note = extra > 0.99 ? `<br><span class="vs-bill">${extra <= 10
-				? __("{0} bill se zyada: round off mein jayenge, bill poora ho jayega", [format_currency(extra)])
-				: __("{0} bill se zyada: customer ke khate mein advance (credit) rahenge", [format_currency(extra)])}</span>` : "";
+			const extra_note = extra > 0.99 ? `<br><span class="vs-bill">${extra_txt(extra)}</span>` : "";
 			frappe.confirm(msg + extra_note, async () => {
 				const image = file ? await this.shrink(file) : null;
 				const r = adv
 					? await frappe.call({ method: VS_API + "record_advance", freeze: true,
 						args: { sales_order: h.name, mode: this.pay_mode, amount, reference, image, posting_date: online ? posting_date : null } })
 					: await frappe.call({ method: VS_API + "record_payment", freeze: true,
-						args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference, image, posting_date: online ? posting_date : null } });
+						args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference, image, posting_date: online ? posting_date : null,
+							extra_as: extra > 0.99 ? extra_as(extra) : null } });
 				if (!r || !r.message) return;
 				frappe.msgprint(r.message.status === "pending"
 					? { title: __("Payment owner ko bhej di"), indicator: "orange", message: __("Owner ke confirm karne par darj hogi.") }
