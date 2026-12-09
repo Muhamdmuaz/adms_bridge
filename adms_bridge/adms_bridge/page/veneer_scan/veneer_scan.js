@@ -1027,9 +1027,14 @@ class VeneerScan {
 		const calc = () => {
 			ps.amount = $amt.val(); ps.discount = $dis.val();
 			const left = due - flt(ps.amount) - flt(ps.discount);
-			this.$root.find(".vs-pcalc").html(left < -0.99
-				? `<span style="color:var(--red-600)">${__("Amount + discount baqi se {0} zyada hai", [format_currency(-left)])}</span>`
-				: `${__("Is ke baad baqi")}: ${format_currency(left)}`);
+			const extra_ok = !adv && flt(ps.discount) <= 0 && due > 0.99;  // a bill may be paid a little over
+			this.$root.find(".vs-pcalc").html(left >= -0.99
+				? `${__("Is ke baad baqi")}: ${format_currency(left)}`
+				: !extra_ok
+					? `<span style="color:var(--red-600)">${__("Amount + discount baqi se {0} zyada hai", [format_currency(-left)])}</span>`
+					: `<span class="vs-bill">${-left <= 10
+						? __("{0} bill se zyada: round off mein jayenge, bill poora ho jayega", [format_currency(-left)])
+						: __("{0} bill se zyada: customer ke khate mein advance (credit) rahenge", [format_currency(-left)])}</span>`);
 		};
 		$amt.on("input", () => { ps.amt_touched = true; calc(); });
 		$dis.on("input", () => {
@@ -1055,7 +1060,7 @@ class VeneerScan {
 					ps.ocr = o || { failed: true };
 					if (o && o.reference) { ps.reference = o.reference; }
 					if (o && o.date) ps.date = o.date;
-					if (o && o.amount && !ps.amt_touched && flt(o.amount) <= due + 0.99) { ps.amount = o.amount; ps.amt_touched = true; }
+					if (o && o.amount && !ps.amt_touched && (!adv || flt(o.amount) <= due + 0.99)) { ps.amount = o.amount; ps.amt_touched = true; }
 					this.render();
 				});
 			});
@@ -1075,12 +1080,16 @@ class VeneerScan {
 			const posting_date = this.$root.find(".vs-pdate").val() || null;
 			const file = (this.$root.find(".vs-pimg")[0].files || [])[0] || ps.file;
 			if (amount + discount <= 0) { frappe.msgprint(__("Amount likhein.")); return; }
-			if (amount + discount > due + 0.99) { frappe.msgprint(__("Amount + discount baqi raqam se zyada hai.")); return; }
+			const extra = flt(amount + discount - due, 2);
+			if (extra > 0.99 && (adv || discount > 0 || due <= 0.99)) { frappe.msgprint(__("Amount + discount baqi raqam se zyada hai.")); return; }
 			if (amount > 0 && online && !reference) { frappe.msgprint(__("Online payment ka Reference / Transaction ID likhna zaroori hai.")); return; }
 			const msg = amount > 0
 				? `${online ? __("Online") : __("Cash")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}${online ? `<br>Ref: <b>${this.esc(reference)}</b> &middot; ${frappe.datetime.str_to_user(posting_date)}` : ""}`
 				: `${__("Sirf discount")}: <b>${format_currency(discount)}</b> (${__("koi paisa nahi")})`;
-			frappe.confirm(msg, async () => {
+			const extra_note = extra > 0.99 ? `<br><span class="vs-bill">${extra <= 10
+				? __("{0} bill se zyada: round off mein jayenge, bill poora ho jayega", [format_currency(extra)])
+				: __("{0} bill se zyada: customer ke khate mein advance (credit) rahenge", [format_currency(extra)])}</span>` : "";
+			frappe.confirm(msg + extra_note, async () => {
 				const image = file ? await this.shrink(file) : null;
 				const r = adv
 					? await frappe.call({ method: VS_API + "record_advance", freeze: true,
@@ -1107,7 +1116,7 @@ class VeneerScan {
 			${o.amount ? `<br>${__("Amount")}: <b>${format_currency(o.amount)}</b>` : ""}
 			${o.date ? `<br>${__("Date")}: <b>${frappe.datetime.str_to_user(o.date)}</b>` : ""}
 			${o.amount && diff > 0.99 ? `<br><span class="vs-warn-txt">${__("Bill ka baqi {0} hai: {1} ka farq. Discount dena ho to Discount mein likhein.", [format_currency(due), format_currency(diff)])}</span>` : ""}
-			${o.amount && diff < -0.99 ? `<br><span class="vs-warn-txt">${__("Slip ki raqam bill ke baqi se zyada hai.")}</span>` : ""}</div>`;
+			${o.amount && diff < -0.99 ? `<br><span class="vs-bill">${__("Slip ki raqam bill ke baqi se {0} zyada hai.", [format_currency(-diff)])}</span>` : ""}</div>`;
 	}
 
 	read_slip(file) {

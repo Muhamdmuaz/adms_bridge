@@ -1501,7 +1501,8 @@ MAIN_CASH = "Cash - UTPL"
 BANK_ACCOUNT = "3440301000003202 - AUM Trading - UTPL"
 DISCOUNT_ACCOUNT = "Discount Account - UTPL"
 SCAN_TAG = "[Veneer Scan]"
-BILL_UOM = "Sq.Ft"  # unit of a bill row priced by the bundle's customer size (stock stays in SQFT)
+BILL_UOM = "Sq.Ft"
+EXTRA_ROUND_LIMIT = 10  # Rs paid over a bill up to this go to Round Off; more stays as the customer's advance  # unit of a bill row priced by the bundle's customer size (stock stays in SQFT)
 
 
 def _is_owner():
@@ -1679,9 +1680,13 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 	due = flt(si.outstanding_amount) - _pending_total(si.name)
 	if amount <= 0 and discount <= 0:
 		frappe.throw(_("Amount likhein."))
-	if amount + discount > due + 0.99:
+	# a customer may pay a little more than the bill: up to EXTRA_ROUND_LIMIT goes to Round Off (income),
+	# more stays on the customer's account as an advance (credit) for the next bill
+	extra = flt(amount + discount - due, 2)
+	if extra > 0.99 and (discount > 0 or due <= 0.99):
 		frappe.throw(_("Amount + discount ({0}) baqi raqam ({1}) se zyada hai (pending payments bhi gine gaye hain).").format(
 			amount + discount, flt(due, 2)))
+	extra = extra if extra > 0.99 else 0
 	reference = (reference or "").strip()
 	if amount <= 0:
 		return _discount_only(si, discount, image)
@@ -1709,12 +1714,18 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		"reference_no": reference or None, "reference_date": on if reference else None, "cost_center": cc,
 		"project": si.project or None,
 		"custom_remarks": 1,  # keep the tag: ERPNext rewrites remarks otherwise
-		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}".format(SCAN_TAG, mode.title(), si.name,
-			si.customer_name, _user_label(frappe.session.user)),
+		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}{5}".format(SCAN_TAG, mode.title(), si.name,
+			si.customer_name, _user_label(frappe.session.user),
+			"" if not extra else (". Rs {0} bill se zyada aaye ({1})".format(frappe.utils.fmt_money(extra, precision=0),
+				"round off" if extra <= EXTRA_ROUND_LIMIT else "customer ke khate mein advance"))),
 		"references": [{"reference_doctype": "Sales Invoice", "reference_name": si.name,
-			"allocated_amount": flt(amount + discount, 2)}],
+			"allocated_amount": flt(amount + discount - extra, 2)}],
 		"deductions": [{"account": DISCOUNT_ACCOUNT, "cost_center": cc, "amount": discount, "description": "Discount"}] if discount else [],
 	})
+	if extra and extra <= EXTRA_ROUND_LIMIT:
+		ro = frappe.get_cached_value("Company", si.company, "round_off_account")
+		pe.append("deductions", {"account": ro, "cost_center": cc, "amount": -extra,
+			"description": "Rs {0} bill se zyada aaye".format(frappe.utils.fmt_money(extra, precision=0))})
 	pe.flags.ignore_permissions = True
 	pe.insert()
 	_save_picture(image, None, "Payment Entry", pe.name)
@@ -1727,7 +1738,8 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 			_user_label(frappe.session.user), "Cash" if mode == "cash" else "Online",
 			frappe.utils.fmt_money(amount, precision=0), (", discount Rs " + frappe.utils.fmt_money(discount, precision=0)) if discount else "",
 			si.customer_name, si.name), "Payment Entry", pe.name)
-	return {"name": pe.name, "status": status,
+	return {"name": pe.name, "status": status, "extra": extra,
+		"extra_as": ("" if not extra else ("round" if extra <= EXTRA_ROUND_LIMIT else "credit")),
 		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
 
 
