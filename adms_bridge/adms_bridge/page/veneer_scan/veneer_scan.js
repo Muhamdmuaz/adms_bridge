@@ -1187,7 +1187,8 @@ class VeneerScan {
 					const blob = await (await fetch(m.pdf)).blob();
 					const file = new File([blob], `${invoice}.pdf`, { type: "application/pdf" });
 					if (navigator.canShare && navigator.canShare({ files: [file] })) {
-						await navigator.share({ files: [file], title: invoice, text: m.message.split("\nBill (PDF)")[0] });
+						// only the PDF goes out - no message text with it
+						await navigator.share({ files: [file] });
 						return;
 					}
 				} catch (err) {
