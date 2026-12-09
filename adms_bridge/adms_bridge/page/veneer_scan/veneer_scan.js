@@ -13,6 +13,7 @@ const VS_API = "adms_bridge.veneer_scan.";
 class VeneerScan {
 	constructor(page) {
 		this.page = page;
+		this.UR = ((frappe.boot || {}).lang || "") === "ur"; // Urdu users see the customer's Urdu name (Alias)
 		this.$root = $('<div class="vs-root"></div>').appendTo(page.main);
 		this.reset();
 		this.inject_style();
@@ -112,13 +113,19 @@ class VeneerScan {
 		return { tone: m[0], label: m[1] };
 	}
 
+	cname(en, ur) {
+		// customer name for display: Urdu users get the Urdu name first, with the English name beside it
+		if (this.UR && ur) return `${this.esc(ur)}${en && en !== ur ? ` <span class="vs-muted vs-en">${this.esc(en)}</span>` : ""}`;
+		return this.esc(en || "");
+	}
+
 	proj_head(p) {
 		const s = this.proj_status(p);
 		const pname = p.project_name && p.project_name !== p.customer_name ? ` &middot; ${this.esc(p.project_name)}` : "";
 		const cid = p.customer && p.customer !== p.customer_name ? ` &middot; ${this.esc(p.customer)}` : "";
 		return `<div class="vs-pc-head">
-			<div class="vs-pc-top"><div class="vs-pc-name">${this.esc(p.customer_name || p.customer)}</div><span class="vs-pc-badge">${s.label}</span></div>
-			<div class="vs-pc-sub"><span class="vs-pc-no">${this.esc(p.project)}</span>${pname} &middot; ${frappe.datetime.str_to_user(p.date)}${cid}</div>
+			<div class="vs-pc-top"><div class="vs-pc-name">${this.UR && p.customer_ur ? this.esc(p.customer_ur) : this.esc(p.customer_name || p.customer)}</div><span class="vs-pc-badge">${s.label}</span></div>
+			<div class="vs-pc-sub"><span class="vs-pc-no">${this.esc(p.project)}</span>${this.UR && p.customer_ur ? ` &middot; ${this.esc(p.customer_name)}` : ""}${pname} &middot; ${frappe.datetime.str_to_user(p.date)}${cid}</div>
 		</div>`;
 	}
 
@@ -179,7 +186,7 @@ class VeneerScan {
 					${lines}
 				</div>
 				${dbtn || bbtn || cbtn || pbtn ? `<div class="vs-pc-foot vs-btns">${pbtn} ${dbtn} ${bbtn} ${cbtn}</div>` : ""}
-				<div class="vs-pc-end">${__("Project khatam")}: ${this.esc(p.customer_name || p.customer)} &middot; ${this.esc(p.project)}</div></div>`;
+				<div class="vs-pc-end">${__("Project khatam")}: ${this.UR && p.customer_ur ? this.esc(p.customer_ur) : this.esc(p.customer_name || p.customer)} &middot; ${this.esc(p.project)}</div></div>`;
 		}).join(""));
 		$list.find(".vs-complete").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
@@ -364,7 +371,7 @@ class VeneerScan {
 
 	render_customers($list, rows) {
 		$list.html(rows.map((c, i) => `<div class="vs-card vs-tap" data-i="${i}">
-			<b>${this.esc(c.customer_name)}</b> <span class="vs-muted">${this.esc(c.name)}</span></div>`).join(""));
+			<b>${this.cname(c.customer_name, c.customer_ur)}</b> <span class="vs-muted">${this.esc(c.name)}</span></div>`).join(""));
 		$list.find(".vs-tap").on("click", (e) => {
 			this.target = rows[cint($(e.currentTarget).attr("data-i"))];
 			this.lines = [];
@@ -377,7 +384,7 @@ class VeneerScan {
 		if (this.mode === "project" && this.target.all) {
 			const t = this.target;
 			return `<div class="vs-target vs-blue-bg">
-				<div><b>${__("Project")}: ${this.esc(t.customer_name)}</b> <span>${this.esc(t.customer)}</span></div>
+				<div><b>${__("Project")}: ${this.cname(t.customer_name, t.customer_ur)}</b> <span>${this.esc(t.customer)}</span></div>
 				<div>${this.esc(t.project)} &middot; ${this.esc(t.project_name)}</div>
 				<div class="vs-target-line">${__("Poora project")} (${t.all.length} ${__("kaam")}):</div>
 				<div><small>${t.all.map((l) => `${this.esc((l.text || [])[0] || l.item_code)} &middot; ${this.num(l.qty)} ${this.esc(l.uom)}`).join("<br>")}</small></div></div>`;
@@ -385,12 +392,12 @@ class VeneerScan {
 		if (this.mode === "project") {
 			const t = this.target;
 			return `<div class="vs-target vs-blue-bg">
-				<div><b>${__("Project")}: ${this.esc(t.customer_name)}</b> <span>${this.esc(t.customer)}</span></div>
+				<div><b>${__("Project")}: ${this.cname(t.customer_name, t.customer_ur)}</b> <span>${this.esc(t.customer)}</span></div>
 				<div>${this.esc(t.project)} &middot; ${this.esc(t.project_name)}</div>
 				<div class="vs-target-line">${t.line.text.map((x) => this.esc(x)).join("<br>")}</div>
 				<div><small>${this.esc(t.line.item_code)} &middot; ${this.num(t.line.qty)} ${this.esc(t.line.uom)} &middot; ${this.esc(t.line.so)}</small></div></div>`;
 		}
-		return `<div class="vs-target vs-green-bg"><div><b>${__("Sale")}: ${this.esc(this.target.customer_name)}</b> <span>${this.esc(this.target.name)}</span></div></div>`;
+		return `<div class="vs-target vs-green-bg"><div><b>${__("Sale")}: ${this.cname(this.target.customer_name, this.target.customer_ur)}</b> <span>${this.esc(this.target.name)}</span></div></div>`;
 	}
 
 	// ------------------------------------------------------------ scan
@@ -819,7 +826,7 @@ class VeneerScan {
 					? `<span class="indicator-pill red vs-retpill">↩️ ${__("RETURN")}</span>`
 					: `<span class="indicator-pill orange vs-retpill">↩️ ${__("Partial Return")}</span>`;
 				return `<div class="vs-card${rets.length ? " vs-card-ret" : ""}">
-					<div class="vs-card-head"><b>${this.esc(h.customer_name)}</b> <span class="vs-muted">${this.esc(h.customer)}</span></div>
+					<div class="vs-card-head"><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span class="vs-muted">${this.esc(h.customer)}</span></div>
 					<div class="vs-muted">${this.esc(h.name)} &middot; ${frappe.datetime.str_to_user(h.date)} &middot; <b>${format_currency(h.total)}</b> ${h.full_return ? "" : badge} ${ret_badge}</div>
 					${rets.map((x) => `<div class="vs-retline">↩️ ${__("Return")}: <a href="/app/sales-invoice/${encodeURIComponent(x.name)}">${this.esc(x.name)}</a>
 						&middot; ${frappe.datetime.str_to_user(x.date)} &middot; ${this.num(x.pieces)} pcs &middot; <b>${format_currency(x.amount)}</b></div>`).join("")}
@@ -951,7 +958,7 @@ class VeneerScan {
 		const total = () => h.items.reduce((a, x) => a + flt(x.qty) * flt(this.$root.find(`.vs-rate[data-r="${x.row}"]`).val() || x.rate), 0);
 		this.$root.html(`
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Rate lagayein & Submit")}</b></div>
-			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div><div>${this.esc(h.name)} &middot; Draft</div></div>
+			<div class="vs-target vs-green-bg"><div><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span>${this.esc(h.customer)}</span></div><div>${this.esc(h.name)} &middot; Draft</div></div>
 			${h.items.map((x) => `<div class="vs-card">
 				<div>${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}</div>
 				<div class="vs-muted">${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cost ? ` &middot; ${__("Kharid")}: <b class="vs-cost" data-r="${this.esc(x.row)}" data-c="${x.cost}">${format_currency(x.cost)}</b> / ${this.esc(x.uom)}` : ""}</div>
@@ -998,7 +1005,7 @@ class VeneerScan {
 		const adv = h.kind === "advance";
 		this.$root.html(`
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Baad mein")}</button><b>${adv ? __("Advance") : __("Payment")}</b></div>
-			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div>
+			<div class="vs-target vs-green-bg"><div><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span>${this.esc(h.customer)}</span></div>
 				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(due)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div>
 				${adv ? `<div><small>${__("Bill abhi submit nahi hua: ye advance Sales Order mein lagega")}</small></div>` : ""}</div>
 			<label style="margin-top:10px">📷 ${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
@@ -1206,7 +1213,7 @@ class VeneerScan {
 		const rows = h.items.filter((x) => x.can_return && x.pieces - x.returned > 0.05);
 		this.$root.html(`
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Maal wapis (Return)")}</b></div>
-			<div class="vs-target vs-green-bg"><div><b>${this.esc(h.customer_name)}</b> <span>${this.esc(h.customer)}</span></div>
+			<div class="vs-target vs-green-bg"><div><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span>${this.esc(h.customer)}</span></div>
 				<div>${this.esc(h.name)} &middot; ${frappe.datetime.str_to_user(h.date)} &middot; ${format_currency(h.total)}</div></div>
 			<div class="vs-sub">${__("Har bundle ke saamne likhein kitne pieces wapis aaye")}</div>
 			${rows.map((x) => `<div class="vs-card">
@@ -1489,6 +1496,7 @@ class VeneerScan {
 			.vs-dl { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
 			.vs-dl input { margin-top: 4px; transform: scale(1.3); }
 			.vs-bill { color: #8a4b00; }
+			.vs-en { font-weight: 400; font-size: 0.8em; }
 			.vs-pc { --vs-tone: #64748b; --vs-tint: rgba(100,116,139,.10); border: 1px solid var(--border-color); border-left: 7px solid var(--vs-tone);
 				border-radius: 12px; margin: 0 0 22px; background: var(--card-bg); box-shadow: 0 2px 8px rgba(0,0,0,.10); overflow: hidden; }
 			.vs-pc-head { background: var(--vs-tint); padding: 10px 12px 9px; border-bottom: 2px solid var(--vs-tone); }

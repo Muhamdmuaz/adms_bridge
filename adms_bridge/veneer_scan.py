@@ -322,7 +322,8 @@ def _project_card(p, owner, detail=True):
 	nxt = next((s["key"] for s in steps if s["state"] != "done"), None)
 	card = {
 		"project": p.name, "project_name": p.project_name, "status": p.status,
-		"customer": sos[0].customer, "customer_name": sos[0].customer_name, "date": str(sos[0].transaction_date),
+		"customer": sos[0].customer, "customer_name": sos[0].customer_name, "customer_ur": _cust_ur(sos[0].customer),
+		"date": str(sos[0].transaction_date),
 		"sales_orders": [s.name for s in sos], "steps": steps, "next": nxt, "warnings": warnings,
 		"can_deliver": p.status != "Completed" and any(flt(s.per_delivered) < 100 for s in sos),
 		"can_close": p.status != "Completed" and delivered and not any(l["complete_wo"] for l in lines),
@@ -356,10 +357,15 @@ def open_projects(txt=None):
 	return out
 
 
+def _cust_ur(customer):
+	"""The customer's Urdu name (kept in Alias), for Urdu users' search and display."""
+	return (frappe.get_cached_value("Customer", customer, "alias") or "") if customer else ""
+
+
 def _project_matches(p, txt):
-	hay = " ".join([p.name, p.project_name or "", p.customer or ""] + [
-		f"{s.customer} {s.customer_name}" for s in frappe.get_all("Sales Order", filters={"project": p.name, "docstatus": 1},
-			fields=["customer", "customer_name"])]).lower()
+	hay = " ".join([p.name, p.project_name or "", p.customer or "", _cust_ur(p.customer)] + [
+		f"{s.customer} {s.customer_name} {_cust_ur(s.customer)}" for s in frappe.get_all("Sales Order",
+			filters={"project": p.name, "docstatus": 1}, fields=["customer", "customer_name"])]).lower()
 	return txt in hay
 
 
@@ -512,12 +518,13 @@ def customers(txt=None):
 	txt = (txt or "").strip()
 	or_filters = None
 	if txt:
-		or_filters = [["name", "like", f"%{txt}%"], ["customer_name", "like", f"%{txt}%"], ["mobile_no", "like", f"%{txt}%"]]
+		or_filters = [["name", "like", f"%{txt}%"], ["customer_name", "like", f"%{txt}%"], ["mobile_no", "like", f"%{txt}%"],
+			["alias", "like", f"%{txt}%"]]
 	return frappe.get_list(
 		"Customer",
 		filters={"disabled": 0},
 		or_filters=or_filters,
-		fields=["name", "customer_name", "mobile_no"],
+		fields=["name", "customer_name", "mobile_no", "alias as customer_ur"],
 		order_by="modified desc",
 		limit_page_length=25,
 	)
@@ -1145,8 +1152,9 @@ def sale_history(txt=None):
 	cond, args = "", []
 	if txt:
 		cond = """and (s.name like %s or s.customer like %s or s.customer_name like %s or i.batch_no like %s
-			or s.name in (select r.return_against from `tabSales Invoice` r where r.is_return = 1 and r.name like %s))"""
-		args = [f"%{txt}%"] * 5
+			or s.name in (select r.return_against from `tabSales Invoice` r where r.is_return = 1 and r.name like %s)
+			or s.customer in (select c.name from `tabCustomer` c where c.alias like %s))"""
+		args = [f"%{txt}%"] * 6
 	owner = _is_owner()
 	names = frappe.db.sql(
 		f"""select distinct s.name from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
@@ -1192,6 +1200,7 @@ def sale_history(txt=None):
 			"date": str(si.posting_date),
 			"customer": si.customer,
 			"customer_name": si.customer_name,
+			"customer_ur": _cust_ur(si.customer),
 			"docstatus": si.docstatus,
 			"status": si.status,
 			"total": flt(si.rounded_total or si.grand_total),
