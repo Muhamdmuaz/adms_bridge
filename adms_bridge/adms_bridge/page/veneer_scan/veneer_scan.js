@@ -402,7 +402,7 @@ class VeneerScan {
 			<button class="btn vs-big vs-dark vs-scan">${__("Scan Bundle")}<small>${__("Camera se sticker ka QR")}</small></button>
 			<div class="vs-manual"><input type="text" inputmode="numeric" class="form-control vs-code" placeholder="${__("Bundle ID ya bundle number (jaise 7)")}">
 				<button class="btn btn-default vs-open">${__("Kholein")}</button></div>
-			${this.mode === "project" ? `<button class="btn btn-default vs-addwaste" style="width:100%;margin-top:6px">+ ${__("Waste se (bina bundle)")}</button>` : ""}
+			<button class="btn btn-default vs-addwaste" style="width:100%;margin-top:6px">+ ${__("Waste se (bina bundle)")}</button>
 			<div class="vs-sub">${__("Is dafa ke bundles")} (${this.lines.length})</div>
 			${this.lines.length ? this.lines_table(true) : `<div class="vs-muted">${__("Abhi koi bundle nahi.")}</div>`}
 			${this.lines.length ? `<div class="vs-total">${__("Total")}: ${this.num(tot)} sqft</div>
@@ -418,6 +418,7 @@ class VeneerScan {
 		this.$root.find(".vs-code").on("keydown", (e) => { if (e.key === "Enter") open(); });
 		this.bind_line_actions();
 		this.$root.find(".vs-addwaste").on("click", () => {
+			if (this.mode === "sale") return this.add_waste_sale();
 			frappe.prompt([
 				{ fieldtype: "Data", fieldname: "wood", label: __("Lakri (jaise White Ash)") },
 				{ fieldtype: "Float", fieldname: "sqft", label: __("Kitni SQFT waste lagi"), reqd: 1 },
@@ -431,13 +432,56 @@ class VeneerScan {
 		this.$root.find(".vs-next").on("click", () => { this.view = "confirm"; this.render(); });
 	}
 
+	add_waste_sale() {
+		// waste sold to a customer: the bill shows only the wood and the sizes, never that it is waste
+		const parse = (txt) => {
+			const sizes = [], bad = [];
+			(txt || "").split(/\n+/).map((x) => x.trim()).filter(Boolean).forEach((ln) => {
+				const p = ln.split(/\s*[x×*X]\s*/);
+				const L = this.parse_inch(p[0]), W = this.parse_inch(p[1]), pcs = flt(p[2]);
+				if (p.length === 3 && L > 0 && W > 0 && pcs > 0) sizes.push({ Ls: p[0].trim(), Ws: p[1].trim(), L, W, pcs });
+				else bad.push(ln);
+			});
+			return { sizes, bad, sqft: flt(sizes.reduce((a, z) => a + (z.L * z.W * z.pcs) / 144, 0), 3) };
+		};
+		const d = new frappe.ui.Dialog({
+			title: __("Waste se sale"),
+			fields: [
+				{ fieldtype: "Link", fieldname: "wood", options: "Item", reqd: 1, label: __("Lakdi (bill par yehi naam aayega)"),
+					get_query: () => ({ filters: { has_batch_no: 1, disabled: 0 } }) },
+				{ fieldtype: "Small Text", fieldname: "sizes", label: __("Sizes: har line par L x W x pieces (jaise 40-3 x 12 x 5)") },
+				{ fieldtype: "HTML", fieldname: "calc" },
+				{ fieldtype: "Float", fieldname: "sqft", label: __("Ya seedha SQFT (agar sizes nahi likhe)") },
+				{ fieldtype: "HTML", fieldname: "note", options: `<div class="vs-muted"><small>${__("Bill par sirf lakdi ka naam aur sizes jayenge. Stock Waste-Veneer se niklegi.")}</small></div>` },
+			],
+			primary_action_label: __("Add"),
+			primary_action: (v) => {
+				const r = parse(v.sizes);
+				if (r.bad.length) return frappe.msgprint(__("Ye line samajh nahi aayi: {0}", [this.esc(r.bad[0])]));
+				const sqft = r.sizes.length ? r.sqft : flt(v.sqft, 3);
+				if (!v.wood || sqft <= 0) return frappe.msgprint(__("Lakdi aur sizes (ya SQFT) likhein."));
+				this.lines.push({ waste: true, wood_item: v.wood, sizes: r.sizes, pieces: r.sizes.reduce((a, z) => a + z.pcs, 0), sqft,
+					info: { item_name: v.wood, bundle_no: "Waste", bundle_id: "", L: "-", W: "-" } });
+				d.hide();
+				this.render();
+			},
+		});
+		const recalc = () => {
+			const r = parse(d.get_value("sizes"));
+			d.fields_dict.calc.$wrapper.html(r.sizes.length || r.bad.length ? `<div class="vs-calc">${r.sizes.length ? `${__("Total")}: <b>${this.num(r.sqft)} sqft</b>` : ""}
+				${r.bad.length ? `<div class="vs-warn-txt">${__("Samajh nahi aayi")}: ${this.esc(r.bad.join(", "))}</div>` : ""}</div>` : "");
+		};
+		d.fields_dict.sizes.$input && d.fields_dict.sizes.$input.on("input", recalc);
+		d.show();
+	}
+
 	lines_table(editable) {
 		return `<table class="table table-bordered vs-table"><thead><tr>
 			<th>${__("Bundle")}</th><th>${__("Veneer")}</th><th>${__("Size")}</th><th class="text-right">${__("Pcs")}</th><th class="text-right">SQFT</th>${editable ? "<th></th>" : ""}</tr></thead>
 			<tbody>${this.lines.map((l, i) => `<tr>
 				<td>${l.waste ? `<b>${__("Waste")}</b>` : `<b>#${this.esc(l.info.bundle_no || "-")}</b><br><small>${this.esc(l.info.bundle_id)}</small>`}</td>
 				<td>${this.esc(l.info.item_name)}${l.strips ? `<br><b>${__("Strips")}</b>: ${this.esc(l.strips.sl)} x ${this.esc(l.strips.sw)} x ${l.strips.sc} = ${this.num(l.strips.rft)} RFT` : ""}${l.warn ? `<br><span class="vs-warn-txt">${this.esc(l.warn)}</span>` : ""}</td>
-				<td>${l.info.L} x ${l.info.W}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${l.info.BL} x ${l.info.BW}</small>` : ""}</td>
+				<td>${l.waste ? ((l.sizes || []).length ? l.sizes.map((z) => `${this.esc(z.Ls)} x ${this.esc(z.Ws)} x ${this.num(z.pcs)}`).join("<br>") : "-") : `${l.info.L} x ${l.info.W}`}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${l.info.BL} x ${l.info.BW}</small>` : ""}</td>
 				<td class="text-right">${this.num(l.pieces)}</td>
 				<td class="text-right">${this.num(l.sqft)}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${this.num(this.bill_sqft(l))}</small>` : ""}</td>
 				${editable ? `<td>${l.waste ? "" : `<button class="btn btn-xs btn-default vs-edit" data-i="${i}">${__("Badlein")}</button>`}
@@ -637,7 +681,9 @@ class VeneerScan {
 			lines: JSON.stringify(this.lines.filter((l) => !l.waste).map((l) => ({ bundle_id: l.info.bundle_id, pieces: l.pieces,
 				strips: l.strips ? { sl: l.strips.sl, sw: l.strips.sw, sc: l.strips.sc } : null }))),
 		};
-		const waste = this.lines.filter((l) => l.waste).map((l) => ({ sqft: l.sqft, wood: l.wood }));
+		const waste = this.lines.filter((l) => l.waste).map((l) => (this.mode === "sale"
+			? { item_code: l.wood_item, sqft: l.sqft, sizes: (l.sizes || []).map((z) => ({ L: z.L, W: z.W, pcs: z.pcs })) }
+			: { sqft: l.sqft, wood: l.wood }));
 		if (waste.length) args.waste = JSON.stringify(waste);
 		if (this.mode === "project") args.so_item = this.target.line.so_item;
 		else args.customer = this.target.name;
@@ -778,7 +824,7 @@ class VeneerScan {
 					${rets.map((x) => `<div class="vs-retline">↩️ ${__("Return")}: <a href="/app/sales-invoice/${encodeURIComponent(x.name)}">${this.esc(x.name)}</a>
 						&middot; ${frappe.datetime.str_to_user(x.date)} &middot; ${this.num(x.pieces)} pcs &middot; <b>${format_currency(x.amount)}</b></div>`).join("")}
 					${h.items.map((x) => `<div class="vs-hline">${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}
-						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
+						&middot; ${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.waste ? ` &middot; <small class="vs-bill">${__("waste se, return nahi")}</small>` : x.cut ? ` &middot; <small class="vs-muted">${__("cut, return nahi")}</small>` : ""}${x.returned ? ` &middot; <span class="vs-warn-txt">${__("Wapis")}: ${this.num(x.returned)} pcs</span>` : ""}</div>`).join("")}
 					${h.project_sale ? `<div class="vs-muted"><small>${__("Project ka bill: return nahi hota")}</small></div>` : ""}
 					${(h.return_pending || []).length ? `<div class="vs-warn-txt"><small>↩️ ${__("Return owner confirm ka intezar")}: ${h.return_pending.map((n) => this.esc(n)).join(", ")}</small></div>` : ""}
 					<div class="vs-muted"><small>${__("Sale")}: ${this.esc(h.sold_by)}</small></div>

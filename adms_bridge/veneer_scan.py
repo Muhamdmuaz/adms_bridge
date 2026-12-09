@@ -586,19 +586,50 @@ def _wood(item_name):
 @frappe.whitelist()
 def save(purpose, lines, customer=None, so_item=None, waste=None):
 	"""purpose 'project' (with so_item = Sales Order Item name) or 'sale' (with customer). A project can also take
-	veneer from the waste stock: waste = [{sqft, wood}]."""
+	veneer from the waste stock: waste = [{sqft, wood}]. A sale can sell waste too: waste = [{item_code (the wood),
+	sizes: [{L, W, pcs}], sqft}] - the bill shows only the wood, never that it came from waste."""
 	_check_role()
 	if purpose == "sale":
-		return _save_sale(customer, lines)
+		return _save_sale(customer, lines, waste)
 	if purpose == "project":
 		return _save_project(so_item, lines, waste)
 	frappe.throw(_("Purpose galat hai."))
 
 
-def _save_sale(customer, lines):
+def _waste_sale_rows(waste):
+	"""Waste veneer sold to a customer: which wood it is (a veneer item, for the bill) and its sizes."""
+	if isinstance(waste, str):
+		waste = json.loads(waste or "[]")
+	rows = []
+	for w in waste or []:
+		item = (w.get("item_code") or "").strip()
+		if not item or not frappe.db.exists("Item", item):
+			frappe.throw(_("Waste ki lakdi chunein."))
+		sizes = []
+		for z in w.get("sizes") or []:
+			L, W, pcs = flt(z.get("L"), 3), flt(z.get("W"), 3), flt(z.get("pcs"), 3)
+			if L > 0 and W > 0 and pcs > 0:
+				sizes.append(frappe._dict(L=L, W=W, pcs=pcs, sqft=flt(L * W * pcs / 144, 3)))
+		sq = flt(sum(z.sqft for z in sizes), 3) if sizes else flt(w.get("sqft"), 3)
+		if sq <= 0:
+			continue
+		name = frappe.db.get_value("Item", item, "item_name") or item
+		rows.append(frappe._dict(item=item, item_name=_wood(name), sizes=sizes, sqft=sq, pieces=flt(sum(z.pcs for z in sizes), 3)))
+	need = flt(sum(r.sqft for r in rows), 3)
+	if rows and need > _waste_available() + 0.01:
+		frappe.throw(_("Waste stock mein sirf {0} sqft hai (jo kisi aur kaam ke liye nahi rakha). {1} sqft likha.").format(
+			frappe.format(_waste_available()), frappe.format(need)))
+	return rows
+
+
+def _save_sale(customer, lines, waste=None):
 	if not customer or not frappe.db.exists("Customer", customer):
 		frappe.throw(_("Customer chunein."))
-	picks = _clean_lines(lines)
+	wrows = _waste_sale_rows(waste)
+	has_lines = any(flt(ln.get("pieces")) > 0 for ln in (json.loads(lines) if isinstance(lines, str) else (lines or [])))
+	if not has_lines and not wrows:
+		frappe.throw(_("Koi bundle ya waste nahi diya."))
+	picks = _clean_lines(lines) if has_lines else []
 	company = frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company")
 	si = frappe.new_doc("Sales Invoice")
 	si.customer = customer
@@ -606,7 +637,7 @@ def _save_sale(customer, lines):
 	si.posting_date = nowdate()
 	si.due_date = nowdate()
 	si.update_stock = 1
-	si.set_warehouse = picks[0].warehouse
+	si.set_warehouse = picks[0].warehouse if picks else WASTE_WAREHOUSE
 	if frappe.db.exists("Cost Center", VENEER_CC):
 		si.cost_center = VENEER_CC
 	for p in picks:
@@ -648,8 +679,27 @@ def _save_sale(customer, lines):
 		if frappe.db.exists("Cost Center", VENEER_CC):
 			row["cost_center"] = VENEER_CC
 		si.append("items", row)
+	for w in wrows:
+		# stock comes out of Waste-Veneer; the bill shows only the wood and its sizes (item_name = the wood)
+		wood = frappe.utils.escape_html(w.item_name)
+		sizes = "".join("<p>{0:g} x {1:g} x {2:g} = {3:g}</p>".format(z.L, z.W, z.pcs, z.sqft) for z in w.sizes)
+		row = {
+			"item_code": WASTE_ITEM,
+			"item_name": w.item_name,
+			"qty": w.sqft,
+			"uom": frappe.db.get_value("Item", WASTE_ITEM, "stock_uom") or "SQFT",
+			"conversion_factor": 1,
+			"warehouse": WASTE_WAREHOUSE,
+			"custom_pieces": w.pieces or None,
+			"description": '<div class="ql-editor read-mode"><p>{0}</p>{1}</div>'.format(wood, sizes),
+		}
+		if frappe.db.exists("Cost Center", VENEER_CC):
+			row["cost_center"] = VENEER_CC
+		si.append("items", row)
 	si.insert()
-	return {"doctype": "Sales Invoice", "name": si.name, "lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft"), p.bill_sqft or None) for p in picks]}
+	return {"doctype": "Sales Invoice", "name": si.name,
+		"lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft"), p.bill_sqft or None) for p in picks]
+			+ [("waste", w.pieces, w.sqft, None, None) for w in wrows]}
 
 
 def _waste_available():
@@ -1100,9 +1150,9 @@ def sale_history(txt=None):
 	owner = _is_owner()
 	names = frappe.db.sql(
 		f"""select distinct s.name from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
-		where s.docstatus < 2 and s.is_return = 0 and ifnull(i.batch_no, '') != '' {cond}
+		where s.docstatus < 2 and s.is_return = 0 and (ifnull(i.batch_no, '') != '' or i.item_code = %s) {cond}
 		order by s.posting_date desc, s.creation desc limit 30""",
-		args,
+		[WASTE_ITEM] + args,
 	)
 	out = []
 	for (name,) in names:
@@ -1133,6 +1183,7 @@ def sale_history(txt=None):
 				"amount": flt(r.amount),
 				"can_return": bool(r.batch_no) and si.docstatus == 1 and not project_sale and not _is_cut_row(r),
 				"cut": _is_cut_row(r),
+				"waste": r.item_code == WASTE_ITEM,
 			})
 			if owner:  # purchase cost per this row's unit, shown to the owner only
 				items[-1]["cost"] = flt(_batch_cost(r.batch_no) * (flt(r.conversion_factor) or 1), 2) if r.batch_no else 0
@@ -1574,7 +1625,7 @@ def submit_bill(invoice, rates):
 	si = frappe.get_doc("Sales Invoice", invoice)
 	if si.docstatus != 0:
 		frappe.throw(_("Ye bill pehle hi submit ho chuka hai."))
-	if not _is_owner() and (_is_project_sale(si) or si.is_return or any(not r.batch_no for r in si.items)):
+	if not _is_owner() and (_is_project_sale(si) or si.is_return or any(not r.batch_no and r.item_code != WASTE_ITEM for r in si.items)):
 		# staff may only finish veneer sales made from scan; project and other bills stay with the owner
 		frappe.throw(_("Ye veneer sale ka bill nahi. Isay sirf owner submit kar sakta hai."), frappe.PermissionError)
 	for r in si.items:
