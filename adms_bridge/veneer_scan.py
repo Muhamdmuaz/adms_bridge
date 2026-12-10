@@ -102,7 +102,10 @@ def _bundle_info(code, exclude=None):
 	)
 	if not b:
 		frappe.throw(_("Bundle {0} ERP mein nahi mila.").format(frappe.bold(code)))
-	item = frappe.db.get_value("Item", b.item, ["item_name", "stock_uom", "has_batch_no"], as_dict=True) or {}
+	# woods ticked "Scan mein customer size likhein" (Shesham): the size on the bill is written at sale time
+	ifields = ["item_name", "stock_uom", "has_batch_no"] + (
+		["custom_scan_customer_size"] if frappe.get_meta("Item").has_field("custom_scan_customer_size") else [])
+	item = frappe.db.get_value("Item", b.item, ifields, as_dict=True) or {}
 	stock = _stock_by_warehouse(b.name)
 	stock_sqft = flt(sum(stock.values()), 3)
 	reserved = reserved_for(b.name, exclude)
@@ -130,6 +133,7 @@ def _bundle_info(code, exclude=None):
 		BL=BL if has_bill else 0,
 		BW=BW if has_bill else 0,
 		bpsq=flt(BL * BW / 144, 4) if has_bill else 0,
+		ask_size=cint(item.get("custom_scan_customer_size")),
 		total_pieces=flt(b.custom_pieces),
 		stock_sqft=stock_sqft,
 		reserved=reserved,
@@ -551,7 +555,8 @@ def _clean_lines(lines, exclude=None):
 		pcs = flt(ln.get("pieces"))
 		if pcs <= 0:
 			continue
-		rows.append(frappe._dict(bundle_id=_bundle_id(ln.get("bundle_id")), pieces=pcs, strips=_strips(ln)))
+		rows.append(frappe._dict(bundle_id=_bundle_id(ln.get("bundle_id")), pieces=pcs, strips=_strips(ln),
+			cL=_parse_inch(ln.get("bill_L")), cW=_parse_inch(ln.get("bill_W"))))
 	if not rows:
 		frappe.throw(_("Koi bundle ya pieces nahi diye."))
 	infos, bad = {}, []
@@ -582,6 +587,13 @@ def _clean_lines(lines, exclude=None):
 			given += line.sqft
 			# the customer is billed by the bundle's customer size (stock still gives out the real SQFT)
 			line.bill_sqft = flt(r.pieces * flt(info.BL) * flt(info.BW) / 144, 3) if flt(info.bpsq) else 0
+			if cint(info.ask_size):
+				# woods like Shesham: the bill size is what was written at sale time (the page fills in the bundle's
+				# customer size to start with); nothing written, or the real size, means a plain SQFT row
+				line.bill_sqft = 0
+				if r.cL > 0 and r.cW > 0 and not r.strips and (flt(r.cL, 3) != flt(info.L, 3) or flt(r.cW, 3) != flt(info.W, 3)):
+					line.BL, line.BW = flt(r.cL, 3), flt(r.cW, 3)
+					line.bill_sqft = flt(r.pieces * line.BL * line.BW / 144, 3)
 			out.append(line)
 	return out
 

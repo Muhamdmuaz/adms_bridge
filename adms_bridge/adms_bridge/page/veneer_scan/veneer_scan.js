@@ -488,7 +488,7 @@ class VeneerScan {
 			<tbody>${this.lines.map((l, i) => `<tr>
 				<td>${l.waste ? `<b>${__("Waste")}</b>` : `<b>#${this.esc(l.info.bundle_no || "-")}</b><br><small>${this.esc(l.info.bundle_id)}</small>`}</td>
 				<td>${this.esc(l.info.item_name)}${l.strips ? `<br><b>${__("Strips")}</b>: ${this.esc(l.strips.sl)} x ${this.esc(l.strips.sw)} x ${l.strips.sc} = ${this.num(l.strips.rft)} RFT` : ""}${l.warn ? `<br><span class="vs-warn-txt">${this.esc(l.warn)}</span>` : ""}</td>
-				<td>${l.waste ? ((l.sizes || []).length ? l.sizes.map((z) => `${this.esc(z.Ls)} x ${this.esc(z.Ws)} x ${this.num(z.pcs)}`).join("<br>") : "-") : `${l.info.L} x ${l.info.W}`}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${l.info.BL} x ${l.info.BW}</small>` : ""}</td>
+				<td>${l.waste ? ((l.sizes || []).length ? l.sizes.map((z) => `${this.esc(z.Ls)} x ${this.esc(z.Ws)} x ${this.num(z.pcs)}`).join("<br>") : "-") : `${l.info.L} x ${l.info.W}`}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${l.csize ? `${this.esc(l.csize.L)} x ${this.esc(l.csize.W)}` : `${l.info.BL} x ${l.info.BW}`}</small>` : ""}</td>
 				<td class="text-right">${this.num(l.pieces)}</td>
 				<td class="text-right">${this.num(l.sqft)}${this.bill_sqft(l) ? `<br><small class="vs-bill">${__("Bill")}: ${this.num(this.bill_sqft(l))}</small>` : ""}</td>
 				${editable ? `<td>${l.waste ? "" : `<button class="btn btn-xs btn-default vs-edit" data-i="${i}">${__("Badlein")}</button>`}
@@ -567,11 +567,27 @@ class VeneerScan {
 		const left = flt(flt(info.avail_pieces) - others, 1);
 		const warn = this.wood_warning(info);
 		const res = (info.reserved || []).map((r) => `${this.esc(r.name)}: ${this.num(r.sqft)} sqft`).join("<br>");
+		// Shesham etc.: the size on the bill is written here; stock still gives out the system size
+		const ask = this.mode === "sale" && cint(info.ask_size);
+		const csize_of = (v) => {
+			if (!ask || v.is_strips) return null;
+			const L = this.parse_inch(v.cl), W = this.parse_inch(v.cw);
+			if (!(L > 0 && W > 0)) return null;
+			if (L === flt(info.L) && W === flt(info.W)) return null;
+			return { L: String(v.cl).trim(), W: String(v.cw).trim(), BL: L, BW: W };
+		};
 		const d = new frappe.ui.Dialog({
 			title: `${__("Bundle")} #${info.bundle_no || "-"} (${info.bundle_id})`,
 			fields: [
 				{ fieldtype: "HTML", fieldname: "info" },
 				{ fieldtype: "Float", fieldname: "pieces", label: __("Kitne pieces?"), default: existing ? existing.pieces : null },
+				...(ask ? [
+					{ fieldtype: "Data", fieldname: "cl", label: __("Bill par lambai (inch)"), depends_on: "eval:!doc.is_strips",
+						default: existing ? (existing.csize ? existing.csize.L : "") : (flt(info.bpsq) ? String(info.BL) : ""),
+						description: __("Customer ka size. Khaali chhorein to system size lagega. 40-3 = 40 3/8") },
+					{ fieldtype: "Data", fieldname: "cw", label: __("Bill par chaurai (inch)"), depends_on: "eval:!doc.is_strips",
+						default: existing ? (existing.csize ? existing.csize.W : "") : (flt(info.bpsq) ? String(info.BW) : "") },
+				] : []),
 				{ fieldtype: "HTML", fieldname: "calc" },
 				{ fieldtype: "Check", fieldname: "is_strips", label: __("Clapper par strips banai hain"), default: existing && existing.strips ? 1 : 0 },
 				{ fieldtype: "Data", fieldname: "sl", label: __("Strip lambai (inch)"), depends_on: "is_strips", default: existing && existing.strips ? existing.strips.sl : "",
@@ -585,6 +601,10 @@ class VeneerScan {
 				const pcs = flt(v.pieces);
 				if (pcs <= 0) { frappe.msgprint(__("Pieces likhein.")); return; }
 				if (pcs > left + 0.05) { frappe.msgprint(__("Sirf {0} pieces bache hain.", [left])); return; }
+				if (ask && !v.is_strips && (this.parse_inch(v.cl) > 0) !== (this.parse_inch(v.cw) > 0)) {
+					frappe.msgprint(__("Bill ka size likhna hai to lambai aur chaurai dono likhein.")); return;
+				}
+				const csize = csize_of(v);
 				let strips = null;
 				if (v.is_strips) {
 					strips = { sl: v.sl, sw: v.sw, sc: cint(v.sc), rft: this.strip_rft(v) };
@@ -595,8 +615,8 @@ class VeneerScan {
 				}
 				const go = () => {
 					const sqft = this.sqft_of(info, pcs, left);
-					if (existing) Object.assign(existing, { pieces: pcs, sqft, info, warn, strips });
-					else this.lines.push({ info, pieces: pcs, sqft, warn, strips });
+					if (existing) Object.assign(existing, { pieces: pcs, sqft, info, warn, strips, csize });
+					else this.lines.push({ info, pieces: pcs, sqft, warn, strips, csize });
 					d.hide();
 					frappe.show_alert({ message: __("Bundle #{0}: {1} pcs add ho gaye", [info.bundle_no || info.bundle_id, pcs]), indicator: "green" }, 4);
 					this.render();
@@ -605,14 +625,20 @@ class VeneerScan {
 				const ask_wide = (next) => wide
 					? frappe.confirm(__("Strip 3 inch se chauri hai. Aam tor par aisi strip sqft mein bikti hai. Phir bhi strips (RFT) mein daalun?"), next)
 					: next();
-				if (warn && !existing) frappe.confirm(`<b>${this.esc(warn)}.</b><br>${__("Phir bhi isi project mein daalun?")}`, () => ask_wide(go));
-				else ask_wide(go);
+				// a typo like 960 instead of 96 would bill ten times over: ask when the bill is far from the real sqft
+				const ratio = csize ? (pcs * csize.BL * csize.BW / 144) / (this.sqft_of(info, pcs, left) || 1) : 1;
+				const ask_size = (next) => ratio > 1.5 || ratio < 0.5
+					? frappe.confirm(__("Bill ka size ({0} x {1}) system size ({2} x {3}) se bahut alag hai. Sahi hai?", [this.esc(csize.L), this.esc(csize.W), info.L, info.W]), next)
+					: next();
+				if (warn && !existing) frappe.confirm(`<b>${this.esc(warn)}.</b><br>${__("Phir bhi isi project mein daalun?")}`, () => ask_size(() => ask_wide(go)));
+				else ask_size(() => ask_wide(go));
 			},
 		});
 		d.fields_dict.info.$wrapper.html(`<div class="vs-binfo">
 			<div class="vs-bwood">${this.esc(info.item_name)}</div>
 			<div>${__("Size")}: <b>${info.L} x ${info.W}</b> &middot; ${__("1 piece")} = ${this.num(info.psq)} sqft</div>
-			${flt(info.bpsq) && this.mode === "sale" ? `<div class="vs-bill">${__("Customer size (bill par)")}: <b>${info.BL} x ${info.BW}</b> &middot; ${__("1 piece")} = ${this.num(info.bpsq)} sqft</div>` : ""}
+			${flt(info.bpsq) && this.mode === "sale" && !ask ? `<div class="vs-bill">${__("Customer size (bill par)")}: <b>${info.BL} x ${info.BW}</b> &middot; ${__("1 piece")} = ${this.num(info.bpsq)} sqft</div>` : ""}
+			${ask ? `<div class="vs-bill">${__("Bill par size aap likhein; stock se system size ki sqft niklegi.")}</div>` : ""}
 			<div>${__("Bache pieces")}: <b class="vs-left">${left}</b> (${this.num(flt(info.avail_sqft) - others * flt(info.psq))} sqft)
 				&middot; ${__("Kahan")}: ${this.esc((info.warehouse || "").replace(" - UTPL", ""))}</div>
 			${res ? `<div class="vs-muted">${__("Pehle se reserve")}:<br>${res}</div>` : ""}
@@ -623,11 +649,14 @@ class VeneerScan {
 		d.fields_dict.info.$wrapper.find(".vs-bhist").on("click", () => this.show_bundle_history(info.bundle_id));
 		const calc = () => {
 			const pcs = flt(d.get_value("pieces"));
-			const bill = flt(info.bpsq) && this.mode === "sale" ? flt((pcs * flt(info.BL) * flt(info.BW)) / 144, 3) : 0;
-			d.fields_dict.calc.$wrapper.html(pcs ? `<div class="vs-calc">${pcs} pcs = <b>${this.num(this.sqft_of(info, pcs, left))} sqft</b>
-				${bill ? `<br><span class="vs-bill">${__("Bill par")}: <b>${this.num(bill)} sqft</b> (${info.BL} x ${info.BW})</span>` : ""}</div>` : "");
+			const cs = csize_of(d.get_values(true) || {});
+			const bill = cs ? flt((pcs * cs.BL * cs.BW) / 144, 3)
+				: (flt(info.bpsq) && this.mode === "sale" && !ask ? flt((pcs * flt(info.BL) * flt(info.BW)) / 144, 3) : 0);
+			d.fields_dict.calc.$wrapper.html(pcs ? `<div class="vs-calc">${pcs} pcs = <b>${this.num(this.sqft_of(info, pcs, left))} sqft</b>${bill ? ` <small class="vs-muted">(${__("stock se")})</small>` : ""}
+				${bill ? `<br><span class="vs-bill">${__("Bill par")}: <b>${this.num(bill)} sqft</b> (${cs ? `${this.esc(cs.L)} x ${this.esc(cs.W)}` : `${info.BL} x ${info.BW}`})</span>` : ""}</div>` : "");
 		};
 		d.fields_dict.pieces.$input.attr("inputmode", "decimal").on("input", calc);
+		if (ask) ["cl", "cw"].forEach((f) => d.fields_dict[f].$input.attr("inputmode", "decimal").on("input", calc));
 		const scalc = () => {
 			const v = d.get_values(true) || {};
 			const rft = this.strip_rft(v);
@@ -651,7 +680,10 @@ class VeneerScan {
 
 	bill_sqft(l) {
 		// sale lines of a bundle with a customer size: the SQFT the customer is billed (stock gives the real SQFT)
-		if (this.mode !== "sale" || l.waste || l.strips || !flt((l.info || {}).bpsq)) return 0;
+		if (this.mode !== "sale" || l.waste || l.strips) return 0;
+		if (l.csize) return flt(flt(l.pieces) * l.csize.BL * l.csize.BW / 144, 3);
+		// woods whose size is written at sale time: nothing written = the system size
+		if (!flt((l.info || {}).bpsq) || cint(l.info.ask_size)) return 0;
 		return flt(flt(l.pieces) * flt(l.info.BL) * flt(l.info.BW) / 144, 3);
 	}
 
@@ -686,7 +718,8 @@ class VeneerScan {
 		const args = {
 			purpose: this.mode,
 			lines: JSON.stringify(this.lines.filter((l) => !l.waste).map((l) => ({ bundle_id: l.info.bundle_id, pieces: l.pieces,
-				strips: l.strips ? { sl: l.strips.sl, sw: l.strips.sw, sc: l.strips.sc } : null }))),
+				strips: l.strips ? { sl: l.strips.sl, sw: l.strips.sw, sc: l.strips.sc } : null,
+				bill_L: l.csize && this.mode === "sale" ? l.csize.L : null, bill_W: l.csize && this.mode === "sale" ? l.csize.W : null }))),
 		};
 		const waste = this.lines.filter((l) => l.waste).map((l) => (this.mode === "sale"
 			? { item_code: l.wood_item, sqft: l.sqft, sizes: (l.sizes || []).map((z) => ({ L: z.L, W: z.W, pcs: z.pcs })) }
