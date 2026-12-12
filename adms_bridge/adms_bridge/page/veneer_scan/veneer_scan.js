@@ -47,12 +47,15 @@ class VeneerScan {
 
 	// ------------------------------------------------------------ home
 	view_home() {
+		// owner's approvals (delivery permission, payments, returns) right on the main screen
 		this.$root.html(`
+			<div class="vs-cash"></div>
 			<div class="vs-title">${__("Ye veneer kis ke liye hai?")}</div>
 			<button class="btn vs-big vs-blue" data-m="project">${__("Project")}<small>${__("Work Order mein jayega")}</small></button>
 			<button class="btn vs-big vs-green" data-m="sale">${__("Sale")}<small>${__("Draft bill banega, rate aap lagayenge")}</small></button>
 			<button class="btn vs-big vs-light vs-hist">${__("Sale History / Return")}<small>${__("Pichli sales, bill share, maal wapis")}</small></button>
 			<button class="btn vs-big vs-light vs-phist">${__("Projects History")}<small>${__("Sab projects, har ek ka step")}</small></button>`);
+		this.load_pending();
 		this.$root.find(".vs-hist").on("click", () => { this.view = "history"; this.render(); });
 		this.$root.find(".vs-phist").on("click", () => { this.view = "phist"; this.render(); });
 		this.$root.find("[data-m]").on("click", (e) => {
