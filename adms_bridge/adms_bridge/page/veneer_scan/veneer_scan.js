@@ -524,19 +524,15 @@ class VeneerScan {
 	lookup(code) {
 		frappe.call({ method: VS_API + "find_bundles", args: { code }, freeze: true }).then((r) => {
 			const m = r.message || {};
-			const rows = m.rows || [];
-			if (rows.length === 1) { this.ask_pieces(rows[0], null); return; }
-			if (!rows.length) {
-				frappe.msgprint(m.empty
-					? __("Bundle number {0} ke {1} bundle(s) ka stock khatam hai.", [this.esc(code), m.empty])
-					: __("{0} naam ka koi bundle nahi mila.", [this.esc(code)]));
-				return;
-			}
-			this.choose_bundle(code, rows, m.empty);
+			const rows = m.rows || [], gone = m.gone || [];
+			// a bundle number that also sits on finished bundles is always shown as a list, so the right one is picked
+			if (rows.length === 1 && !gone.length) { this.ask_pieces(rows[0], null); return; }
+			if (!rows.length && !gone.length) { frappe.msgprint(__("{0} naam ka koi bundle nahi mila.", [this.esc(code)])); return; }
+			this.choose_bundle(code, rows, m.empty, gone);
 		});
 	}
 
-	choose_bundle(code, rows, empty) {
+	choose_bundle(code, rows, empty, gone) {
 		// one bundle number can sit on several bundles (different woods / deliveries): pick the right one
 		const d = new frappe.ui.Dialog({ title: __("Bundle #{0}: {1} bundles", [code.replace(/^#/, ""), rows.length]), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
 		d.fields_dict.h.$wrapper.html(`${rows.map((b, i) => `<div class="vs-card vs-pickb" data-i="${i}" style="cursor:pointer">
@@ -545,7 +541,13 @@ class VeneerScan {
 					${b.reserved_sqft ? ` <span class="vs-warn-txt">(${__("kuch reserved")})</span>` : ""}</div>
 				<div class="vs-muted"><small>ID ${this.esc(b.bundle_id)}${b.date ? ` &middot; ${frappe.datetime.str_to_user(b.date)}` : ""}</small></div>
 			</div>`).join("")}
-			${empty ? `<div class="vs-muted"><small>${__("Is number ke {0} aur bundle(s) ka stock khatam hai.", [empty])}</small></div>` : ""}`);
+			${(gone || []).length ? `<div class="vs-sub" style="margin-top:10px">${__("Is number ke ye bundle khatam hain (ERP mein):")}</div>
+				${gone.map((b) => `<div class="vs-card" style="opacity:.7">
+					<div><b>#${this.esc(b.bundle_no)}</b> &middot; ${this.esc(b.item_name)} &middot; ${b.L} x ${b.W} in &middot; ${this.num(b.total_pieces)} pcs</div>
+					<div class="vs-warn-txt"><small>${__("Khatam")}${b.gone_to ? `: ${this.esc(b.gone_to)}` : ""}</small></div>
+					<div class="vs-muted"><small>ID ${this.esc(b.bundle_id)}${b.date ? ` &middot; ${frappe.datetime.str_to_user(b.date)}` : ""}</small></div></div>`).join("")}
+				<div class="vs-muted"><small>${__("Jo bundle aap ke haath mein hai wo yahan khatam dikh raha hai to us bill ko pehle theek karwayein; doosra bundle na chunein.")}</small></div>`
+				: (empty ? `<div class="vs-muted"><small>${__("Is number ke {0} aur bundle(s) ka stock khatam hai.", [empty])}</small></div>` : "")}`);
 		d.$wrapper.find(".vs-pickb").on("click", (e) => {
 			const b = rows[cint($(e.currentTarget).attr("data-i"))];
 			d.hide();
@@ -712,12 +714,14 @@ class VeneerScan {
 			<div class="vs-total">${__("Total")}: ${this.lines.length} ${__("bundles")} &middot; ${this.num(tot)} sqft</div>
 			${this.lines.some((l) => this.bill_sqft(l)) ? `<div class="vs-sub vs-bill">${__("Customer size wale bundles bill par apne size se lagenge; stock se asal sqft niklegi.")}</div>` : ""}
 			${warn ? `<div class="vs-warn">${__("Kuch bundles ki lakri project se nahi milti. Dobara dekh lein.")}</div>` : ""}
-			<button class="btn vs-big vs-blue vs-go">${__("Confirm")}</button>`);
+			<button class="btn vs-big vs-blue vs-go">${__("Confirm")}</button>
+			${this.mode === "sale" ? `<button class="btn vs-big vs-light vs-quote">${__("Quotation banao")}<small>${__("Stock se kuch nahi niklega, sirf rate batane ke liye")}</small></button>` : ""}`);
 		this.$root.find(".vs-back").on("click", () => { this.view = "scan"; this.render(); });
 		this.$root.find(".vs-go").on("click", () => this.save());
+		this.$root.find(".vs-quote").on("click", () => this.save(true));
 	}
 
-	save() {
+	save(quote) {
 		const args = {
 			purpose: this.mode,
 			lines: JSON.stringify(this.lines.filter((l) => !l.waste).map((l) => ({ bundle_id: l.info.bundle_id, pieces: l.pieces,
@@ -730,9 +734,17 @@ class VeneerScan {
 		if (waste.length) args.waste = JSON.stringify(waste);
 		if (this.mode === "project") args.so_item = this.target.line.so_item;
 		else args.customer = this.target.name;
+		if (quote && this.mode === "sale") args.quote = 1;
 		frappe.call({ method: VS_API + "save", args, freeze: true, freeze_message: __("Save ho raha hai...") }).then((r) => {
 			if (!r.message) return;
 			this.result = r.message;
+			if (r.message.doctype === "Quotation") {
+				// quotation: rates next, nothing leaves stock
+				this.bill = Object.assign({ docstatus: 0 }, r.message);
+				this.view = "bill";
+				this.render();
+				return;
+			}
 			if (this.mode !== "project" && r.message.doctype === "Sales Invoice") {
 				// sale: straight on to rates & submit, then payment - no trip through Sale History
 				frappe.call({ method: VS_API + "sale_history", args: { txt: r.message.name } }).then((x) => {
@@ -755,7 +767,10 @@ class VeneerScan {
 		this.$root.html(`
 			<div class="vs-done">&#10003;</div>
 			<div class="vs-title">${{ complete: __("Kaam mukammal ho gaya"), deliver: __("Delivery ho gayi") }[r.kind]
-				|| (r.doctype === "Work Order" ? __("Work Order mein add ho gaye") : __("Draft bill ban gaya"))}</div>
+				|| (r.doctype === "Work Order" ? __("Work Order mein add ho gaye") : (r.quote ? __("Quotation ban gayi") : __("Draft bill ban gaya")))}</div>
+			${r.quote ? `<div class="vs-center vs-muted">${format_currency(r.total)} &middot; ${__("Stock se kuch nahi nikla")}</div>
+				<div class="vs-btns"><button class="btn btn-default vs-qshare" data-h="pdf" style="flex:1">${__("PDF Share")}</button>
+				<button class="btn btn-default vs-qshare" data-h="wa" style="flex:1">${__("WhatsApp")}</button></div>` : ""}
 			${r.kind === "complete" ? `<div class="vs-center vs-muted">${__("Bundles")}: ${this.num(r.used_sqft)} sqft &middot; ${__("Waste wapis")}: ${this.num(r.waste_sqft)} sqft</div>` : ""}
 			<div class="vs-center"><a class="btn btn-default" href="${url}">${this.esc(r.doctype)}: ${this.esc(r.name)}</a>
 				${(r.others || []).map((n) => `<a class="btn btn-default" href="/app/${r.others_doctype || "delivery-note"}/${encodeURIComponent(n)}">${this.esc(n)}</a>`).join(" ")}</div>
@@ -765,6 +780,7 @@ class VeneerScan {
 			${r.kind ? "" : `<button class="btn vs-big vs-dark vs-again">${__("Isi ke liye aur scan")}</button>`}
 			<button class="btn vs-big vs-light vs-new">${__("Naya scan (shuru se)")}</button>`);
 		this.$root.find(".vs-again").on("click", () => { this.lines = []; this.view = "scan"; this.render(); });
+		this.$root.find(".vs-qshare").on("click", (e) => this.share(r.name, $(e.currentTarget).attr("data-h"), "Quotation"));
 		this.$root.find(".vs-todeliver").on("click", () => this.reload_target_and_deliver());
 		this.$root.find(".vs-afterdeliver").on("click", () => {
 			const proj = this.target.project;
@@ -993,8 +1009,8 @@ class VeneerScan {
 		const h = this.bill;
 		const total = () => h.items.reduce((a, x) => a + flt(x.qty) * flt(this.$root.find(`.vs-rate[data-r="${x.row}"]`).val() || x.rate), 0);
 		this.$root.html(`
-			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Rate lagayein & Submit")}</b></div>
-			<div class="vs-target vs-green-bg"><div><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span>${this.esc(h.customer)}</span></div><div>${this.esc(h.name)} &middot; Draft</div></div>
+			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${h.quote ? __("Quotation: rate lagayein") : __("Rate lagayein & Submit")}</b></div>
+			<div class="vs-target vs-green-bg"><div><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span>${this.esc(h.customer)}</span></div><div>${this.esc(h.name)} &middot; ${h.quote ? __("Quotation (Draft)") : "Draft"}</div></div>
 			${h.items.map((x) => `<div class="vs-card">
 				<div>${x.bundle_no ? `<b>#${this.esc(x.bundle_no)}</b> ` : ""}${this.esc(x.wood)}</div>
 				<div class="vs-muted">${this.num(x.pieces)} pcs &middot; ${this.num(x.qty)} ${this.esc(x.uom)}${x.cost ? ` &middot; ${__("Kharid")}: <b class="vs-cost" data-r="${this.esc(x.row)}" data-c="${x.cost}">${format_currency(x.cost)}</b> / ${this.esc(x.uom)}` : ""}</div>
@@ -1002,8 +1018,8 @@ class VeneerScan {
 					<input class="form-control vs-rate" data-r="${this.esc(x.row)}" inputmode="decimal" value="${flt(x.rate) || ""}" style="width:100px">
 					<span class="vs-amt" data-r="${this.esc(x.row)}">${format_currency(flt(x.qty) * flt(x.rate))}</span></div></div>`).join("")}
 			<div class="vs-total">${__("Total")}: <span class="vs-btot">${format_currency(total())}</span></div>
-			<button class="btn vs-big vs-blue vs-sub-go">${__("Submit")}<small>${__("Bill final ho jayega")}</small></button>`);
-		this.$root.find(".vs-back").on("click", () => { this.view = "history"; this.render(); });
+			<button class="btn vs-big vs-blue vs-sub-go">${__("Submit")}<small>${h.quote ? __("Quotation final ho jayegi, stock nahi niklega") : __("Bill final ho jayega")}</small></button>`);
+		this.$root.find(".vs-back").on("click", () => { this.view = h.quote ? "home" : "history"; this.render(); });
 		this.$root.find(".vs-rate").on("input", (e) => {
 			const row = $(e.currentTarget).attr("data-r");
 			const x = h.items.find((y) => y.row === row);
@@ -1017,6 +1033,18 @@ class VeneerScan {
 			this.$root.find(".vs-rate").each((_, el) => { const v = flt($(el).val()); if (v <= 0) bad = true; rates[$(el).attr("data-r")] = v; });
 			if (bad) { frappe.msgprint(__("Har line ka rate likhein.")); return; }
 			const low = h.items.filter((x) => x.cost && flt(rates[x.row]) < x.cost).length;
+			if (h.quote) {
+				frappe.confirm(__("Quotation {0} final hogi: {1}. Pakka?", [h.name, format_currency(total())])
+					+ (low ? `<br><b style="color:var(--red-600)">${__("{0} line(s) ka rate kharid se kam hai.", [low])}</b>` : ""), () =>
+					frappe.call({ method: VS_API + "submit_quote", args: { quotation: h.name, rates: JSON.stringify(rates) }, freeze: true }).then((r) => {
+						if (!r.message) return;
+						frappe.show_alert({ message: __("Quotation ban gayi"), indicator: "green" }, 5);
+						this.result = { doctype: "Quotation", name: r.message.name, quote: 1, total: r.message.total };
+						this.view = "done";
+						this.render();
+					}));
+				return;
+			}
 			frappe.confirm(__("Bill {0} submit hoga: {1}. Pakka?", [h.name, format_currency(total())])
 				+ (low ? `<br><b style="color:var(--red-600)">${__("{0} line(s) ka rate kharid se kam hai.", [low])}</b>` : ""), () =>
 				frappe.call({ method: VS_API + "submit_bill", args: { invoice: h.name, rates: JSON.stringify(rates) }, freeze: true }).then((r) => {
@@ -1230,8 +1258,8 @@ class VeneerScan {
 		});
 	}
 
-	share(invoice, how) {
-		frappe.call({ method: VS_API + "share_bill", args: { invoice }, freeze: true }).then(async (r) => {
+	share(invoice, how, doctype) {
+		frappe.call({ method: VS_API + "share_bill", args: { invoice, doctype: doctype || "Sales Invoice" }, freeze: true }).then(async (r) => {
 			const m = r.message;
 			if (!m) return;
 			const go = async () => {
@@ -1255,7 +1283,8 @@ class VeneerScan {
 				}
 				if (!window.open(m.pdf, "_blank")) window.location.href = m.pdf;
 			};
-			if (m.draft) frappe.confirm(__("Ye bill abhi Draft hai (rate/amount final nahi). Phir bhi bhejein?"), go);
+			if (m.draft) frappe.confirm(doctype === "Quotation" ? __("Ye quotation abhi Draft hai. Phir bhi bhejein?")
+				: __("Ye bill abhi Draft hai (rate/amount final nahi). Phir bhi bhejein?"), go);
 			else go();
 		});
 	}

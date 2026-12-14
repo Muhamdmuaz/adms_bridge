@@ -193,15 +193,38 @@ def find_bundles(code):
 		"""select name from `tabBatch` where disabled = 0 and ifnull(custom_bundle_no, '') != '' and item not like 'ZZ%%'
 			and (lower(custom_bundle_no) = lower(%s) or lower(custom_bundle_no) like lower(%s))
 		order by item, custom_bundle_no""", (no, "%-" + no), pluck=True)
-	rows, empty = [], 0
+	rows, gone = [], []
 	for n in names:
 		info = _bundle_info(n)
 		if info.stock_sqft > 0.001:
 			rows.append(info)
 		else:
-			empty += 1
+			gone.append(info)
 	rows.sort(key=lambda x: (x.item_name, x.bundle_no, x.bundle_id))
-	return {"rows": rows, "empty": empty}
+	# finished bundles of the same number are shown too (newest first), with the bill / work they went to, so a
+	# bundle wrongly booked elsewhere is noticed instead of another bundle of that number being picked
+	gone.sort(key=lambda x: str(x.date or ""), reverse=True)
+	gone = [frappe._dict(bundle_id=g.bundle_id, bundle_no=g.bundle_no, item_name=g.item_name, L=g.L, W=g.W, date=g.date,
+		total_pieces=g.total_pieces, gone_to=_bundle_gone_to(g.bundle_id)) for g in gone[:6]]
+	return {"rows": rows, "empty": len(gone), "gone": gone}
+
+
+def _bundle_gone_to(bundle_id):
+	"""The last document that took stock out of a bundle, e.g. 'ACC-SINV-2026-00378 (Zain Abbas)'."""
+	last = frappe.db.sql("""select b.voucher_type, b.voucher_no from `tabSerial and Batch Entry` e
+		join `tabSerial and Batch Bundle` b on b.name = e.parent
+		where e.batch_no = %s and e.qty < 0 and b.docstatus = 1 and ifnull(b.is_cancelled, 0) = 0
+			and b.voucher_type in ('Sales Invoice', 'Delivery Note', 'Stock Entry')
+		order by b.creation desc limit 1""", (bundle_id,), as_dict=True)
+	if not last:
+		return ""
+	v = last[0]
+	who = ""
+	if v.voucher_type in ("Sales Invoice", "Delivery Note"):
+		who = frappe.db.get_value(v.voucher_type, v.voucher_no, "customer_name") or ""
+	elif v.voucher_type == "Stock Entry":
+		who = frappe.db.get_value("Stock Entry", v.voucher_no, "project") or ""
+	return "{0}{1}".format(v.voucher_no, " ({0})".format(who) if who else "")
 
 
 # ---------------------------------------------------------------- projects: steps, history, money (owner only)
@@ -603,13 +626,13 @@ def _wood(item_name):
 
 
 @frappe.whitelist()
-def save(purpose, lines, customer=None, so_item=None, waste=None):
+def save(purpose, lines, customer=None, so_item=None, waste=None, quote=None):
 	"""purpose 'project' (with so_item = Sales Order Item name) or 'sale' (with customer). A project can also take
 	veneer from the waste stock: waste = [{sqft, wood}]. A sale can sell waste too: waste = [{item_code (the wood),
 	sizes: [{L, W, pcs}], sqft}] - the bill shows only the wood, never that it came from waste."""
 	_check_role()
 	if purpose == "sale":
-		return _save_sale(customer, lines, waste)
+		return _save_sale(customer, lines, waste, quote=cint(quote))
 	if purpose == "project":
 		return _save_project(so_item, lines, waste)
 	frappe.throw(_("Purpose galat hai."))
@@ -641,7 +664,7 @@ def _waste_sale_rows(waste):
 	return rows
 
 
-def _save_sale(customer, lines, waste=None):
+def _save_sale(customer, lines, waste=None, quote=0):
 	if not customer or not frappe.db.exists("Customer", customer):
 		frappe.throw(_("Customer chunein."))
 	wrows = _waste_sale_rows(waste)
@@ -715,10 +738,74 @@ def _save_sale(customer, lines, waste=None):
 		if frappe.db.exists("Cost Center", VENEER_CC):
 			row["cost_center"] = VENEER_CC
 		si.append("items", row)
+	if quote:
+		return _sale_to_quotation(si, picks)
 	si.insert()
 	return {"doctype": "Sales Invoice", "name": si.name,
 		"lines": [(p.bundle_id, p.pieces, p.sqft, (p.strips or {}).get("rft"), p.bill_sqft or None) for p in picks]
 			+ [("waste", w.pieces, w.sqft, None, None) for w in wrows]}
+
+
+QUOTE_DAYS = 15
+
+
+def _sale_to_quotation(si, picks):
+	"""Same rows as the bill would have, as a Quotation: nothing leaves stock and no bundle is booked."""
+	q = frappe.new_doc("Quotation")
+	q.quotation_to = "Customer"
+	q.party_name = si.customer
+	q.company = si.company
+	q.transaction_date = nowdate()
+	q.valid_till = frappe.utils.add_days(nowdate(), QUOTE_DAYS)
+	bundle_of = {}
+	for r in si.items:
+		row = {k: r.get(k) for k in ("item_code", "item_name", "qty", "uom", "conversion_factor", "description")}
+		q.append("items", row)
+		bundle_of[len(q.items) - 1] = r.batch_no
+	q.insert()
+	owner = _is_owner()
+	items = []
+	for i, r in enumerate(q.items):
+		b = bundle_of.get(i)
+		items.append({
+			"row": r.name,
+			"wood": _wood(r.item_name or r.item_code),
+			"bundle_no": frappe.db.get_value("Batch", b, "custom_bundle_no") if b else None,
+			"pieces": flt(si.items[i].get("custom_pieces")),
+			"qty": flt(r.qty, 3),
+			"uom": r.uom,
+			"rate": 0,
+			"cost": flt(_batch_cost(b) * (flt(r.conversion_factor) or 1), 2) if (owner and b) else 0,
+		})
+	return {"doctype": "Quotation", "name": q.name, "quote": 1, "customer": q.party_name, "customer_name": q.customer_name,
+		"customer_ur": _cust_ur(q.party_name), "items": items}
+
+
+@frappe.whitelist()
+def submit_quote(quotation, rates):
+	"""Set the rates of a quotation made in Veneer Scan and submit it (no stock moves)."""
+	_check_role()
+	if isinstance(rates, str):
+		rates = json.loads(rates or "{}")
+	q = frappe.get_doc("Quotation", quotation)
+	if q.docstatus != 0:
+		frappe.throw(_("Ye quotation pehle hi final ho chuki hai."))
+	for r in q.items:
+		if r.name in rates:
+			r.rate = flt(rates[r.name])
+			r.price_list_rate = 0
+			r.discount_percentage = 0
+			r.discount_amount = 0
+		if flt(r.rate) <= 0:
+			frappe.throw(_("Har line ka rate likhein ({0}).").format(r.item_code))
+	q.flags.ignore_permissions = True
+	q.save()
+	q.submit()
+	if not _is_owner():
+		_notify_owners(_("{0} ne quotation banayi: {1} ({2}), Rs {3}").format(
+			_user_label(frappe.session.user), q.name, q.customer_name,
+			frappe.utils.fmt_money(q.rounded_total or q.grand_total, precision=0)), "Quotation", q.name)
+	return {"name": q.name, "total": flt(q.rounded_total or q.grand_total)}
 
 
 def _waste_available():
@@ -1106,6 +1193,7 @@ def complete_project(project):
 # ---------------------------------------------------------------- sale history, bundle history, returns, sharing
 
 SI_PRINT_FORMAT = "Usman Trader Sales Invoice"
+QTN_PRINT_FORMAT = "Usman Trader Quotation"
 
 
 def _psq(batch):
@@ -1483,24 +1571,26 @@ def _wa_number(customer):
 
 
 @frappe.whitelist()
-def share_bill(invoice):
-	"""Public PDF link of the bill (works without login) and the customer's WhatsApp number."""
+def share_bill(invoice, doctype=None):
+	"""Public PDF link of the bill or quotation (works without login) and the customer's WhatsApp number."""
 	_check_role()
-	si = frappe.get_doc("Sales Invoice", invoice)
+	doctype = "Quotation" if doctype == "Quotation" else "Sales Invoice"
+	fmt = QTN_PRINT_FORMAT if doctype == "Quotation" else SI_PRINT_FORMAT
+	si = frappe.get_doc(doctype, invoice)
 	si.check_permission("read")
 	key = si.get_document_share_key(expires_on=frappe.utils.add_days(nowdate(), 60))
 	from urllib.parse import urlencode
 
-	q = urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "key": key})
+	q = urlencode({"doctype": doctype, "name": si.name, "format": fmt, "no_letterhead": 1, "key": key})
 	pdf = frappe.utils.get_url("/api/method/frappe.utils.print_format.download_pdf?" + q)
 	amount = flt(si.rounded_total or si.grand_total)
-	msg = "Assalam o Alaikum {0},\nUsman Trader - Bill {1}\nTotal: Rs {2}".format(
-		si.customer_name, si.name, frappe.utils.fmt_money(amount, precision=0))
-	if flt(si.outstanding_amount) > 0.99 and si.docstatus == 1:
+	msg = "Assalam o Alaikum {0},\nUsman Trader - {1} {2}\nTotal: Rs {3}".format(
+		si.customer_name, "Quotation" if doctype == "Quotation" else "Bill", si.name, frappe.utils.fmt_money(amount, precision=0))
+	if doctype == "Sales Invoice" and flt(si.outstanding_amount) > 0.99 and si.docstatus == 1:
 		msg += "\nBaqi: Rs {0}".format(frappe.utils.fmt_money(si.outstanding_amount, precision=0))
 	msg += "\nBill (PDF): " + pdf
-	return {"pdf": pdf, "wa": _wa_number(si.customer), "message": msg, "draft": si.docstatus == 0,
-		"print": "/printview?" + urlencode({"doctype": "Sales Invoice", "name": si.name, "format": SI_PRINT_FORMAT, "no_letterhead": 1, "trigger_print": 1})}
+	return {"pdf": pdf, "wa": _wa_number(si.customer if doctype == "Sales Invoice" else si.party_name), "message": msg, "draft": si.docstatus == 0,
+		"print": "/printview?" + urlencode({"doctype": doctype, "name": si.name, "format": fmt, "no_letterhead": 1, "trigger_print": 1})}
 
 
 # ---------------------------------------------------------------- rates, submit, payments (owner confirms)
