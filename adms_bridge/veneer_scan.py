@@ -547,7 +547,7 @@ def customers(txt=None):
 	if txt:
 		or_filters = [["name", "like", f"%{txt}%"], ["customer_name", "like", f"%{txt}%"], ["mobile_no", "like", f"%{txt}%"],
 			["alias", "like", f"%{txt}%"]]
-	return frappe.get_list(
+	rows = frappe.get_list(
 		"Customer",
 		filters={"disabled": 0},
 		or_filters=or_filters,
@@ -555,6 +555,13 @@ def customers(txt=None):
 		order_by="modified desc",
 		limit_page_length=25,
 	)
+	if rows:
+		# money of theirs we still hold (paid more / advance / return): shown next to the name
+		bal = dict(frappe.db.sql("""select party, sum(debit - credit) from `tabGL Entry`
+			where party_type = 'Customer' and is_cancelled = 0 and party in %(p)s group by party""", {"p": [r.name for r in rows]}))
+		for r in rows:
+			r["credit"] = max(flt(-flt(bal.get(r.name)), 2), 0)
+	return rows
 
 
 def _strips(ln):
@@ -1849,6 +1856,132 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 			si.customer_name, si.name), "Payment Entry", pe.name)
 	return {"name": pe.name, "status": status, "extra": extra, "extra_as": extra_as,
 		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
+
+
+# ---------------------------------------------------------------- customer credit: show it, put it on a bill,
+# pay it back (owner). Credit = the customer's money we hold: paid more than a bill, an advance, a return.
+
+def _credit_vouchers(customer):
+	"""Vouchers holding the customer's money not yet used on a bill: [(voucher type, voucher, amount)]."""
+	rows = frappe.db.sql("""select against_voucher_type as vt, against_voucher_no as vn, sum(amount) as amt
+		from `tabPayment Ledger Entry`
+		where party_type = 'Customer' and party = %s and delinked = 0 and account_type = 'Receivable'
+		group by against_voucher_type, against_voucher_no having sum(amount) < -0.009""", (customer,), as_dict=True)
+	return [(r.vt, r.vn, flt(-flt(r.amt), 2)) for r in rows]
+
+
+def _customer_credit(customer):
+	"""open: the customer's unused money that can go on a bill; net: what we owe him after all his bills."""
+	bal = flt(frappe.db.sql("""select sum(debit - credit) from `tabGL Entry`
+		where party_type = 'Customer' and party = %s and is_cancelled = 0""", (customer,))[0][0])
+	return {"open": flt(sum(v[2] for v in _credit_vouchers(customer)), 2), "net": max(flt(-bal, 2), 0)}
+
+
+def _reconcile(customer, company, account, target):
+	"""ERPNext's Payment Reconciliation: put the customer's unused money on `target` (a bill, or the Payment Entry
+	that paid money back). Returns the amount put on it."""
+	prev = frappe.flags.ignore_permissions
+	frappe.flags.ignore_permissions = True
+	try:
+		pr = frappe.get_doc("Payment Reconciliation")
+		pr.company = company
+		pr.party_type = "Customer"
+		pr.party = customer
+		pr.receivable_payable_account = account
+		pr.get_unreconciled_entries()
+		inv = [x.as_dict() for x in pr.invoices if x.invoice_number == target]
+		pay = [x.as_dict() for x in pr.payments]
+		if not inv or not pay:
+			return 0
+		pr.allocate_entries({"payments": pay, "invoices": inv})
+		amt = flt(sum(flt(a.allocated_amount) for a in pr.allocation), 2)
+		if amt > 0:
+			pr.reconcile()
+		return amt
+	finally:
+		frappe.flags.ignore_permissions = prev
+
+
+@frappe.whitelist()
+def customer_credit(customer):
+	_check_role()
+	return _customer_credit(customer)
+
+
+@frappe.whitelist()
+def adjust_credit(invoice):
+	"""Put the customer's credit (extra payments, advances, returns) on this bill. No new money comes in."""
+	_check_role()
+	si = frappe.get_doc("Sales Invoice", invoice)
+	if si.docstatus != 1 or si.is_return:
+		frappe.throw(_("Pehle bill submit karein."))
+	if flt(si.outstanding_amount) <= 0.009:
+		frappe.throw(_("Is bill par kuch baqi nahi."))
+	if not _credit_vouchers(si.customer):
+		frappe.throw(_("Is customer ka koi credit nahi."))
+	amt = _reconcile(si.customer, si.company, si.debit_to, si.name)
+	if not amt:
+		frappe.throw(_("Credit is bill par nahi lag saka."))
+	if not _is_owner():
+		_notify_owners(_("{0} ne customer ka credit bill par lagaya: Rs {1} - {2} ({3})").format(
+			_user_label(frappe.session.user), frappe.utils.fmt_money(amt, precision=0), si.customer_name, si.name),
+			"Sales Invoice", si.name)
+	return {"adjusted": amt, "outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount")),
+		"credit": _customer_credit(si.customer)}
+
+
+@frappe.whitelist()
+def refund_credit(customer, mode, amount, reference=None, posting_date=None, image=None):
+	"""Owner only: pay the customer's credit back (cash or bank). A Payment Entry (Pay) is made and matched with
+	the money it pays back, so the credit goes down by that much."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Paise wapis sirf owner bhej sakta hai."), frappe.PermissionError)
+	if not customer or not frappe.db.exists("Customer", customer):
+		frappe.throw(_("Customer chunein."))
+	amount = flt(amount, 2)
+	c = _customer_credit(customer)
+	room = min(c["open"], c["net"])
+	if amount <= 0:
+		frappe.throw(_("Amount likhein."))
+	if amount > room + 0.01:
+		frappe.throw(_("Customer ka credit sirf Rs {0} hai.").format(frappe.utils.fmt_money(room, precision=0)))
+	reference = (reference or "").strip()
+	if mode == "online":
+		if not reference:
+			frappe.throw(_("Online payment ka Reference / Transaction ID likhna zaroori hai."))
+		dup = frappe.db.get_value("Payment Entry", {"reference_no": reference, "docstatus": ["<", 2], "paid_from": BANK_ACCOUNT}, "name")
+		if dup:
+			frappe.throw(_("Ye Reference ID pehle hi ek payment mein lagi hai: {0}").format(dup))
+		paid_from, mop = BANK_ACCOUNT, ("Wire Transfer" if frappe.db.exists("Mode of Payment", "Wire Transfer") else None)
+		on = frappe.utils.getdate(posting_date) if posting_date else frappe.utils.getdate(nowdate())
+		if on > frappe.utils.getdate(nowdate()):
+			frappe.throw(_("Slip ki date aage ki nahi ho sakti."))
+	elif mode == "cash":
+		paid_from, mop = MAIN_CASH, "Cash"
+		on = frappe.utils.getdate(nowdate())
+	else:
+		frappe.throw(_("Cash ya Online chunein."))
+	company = frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company")
+	account = frappe.db.get_value("Payment Ledger Entry", {"party_type": "Customer", "party": customer, "delinked": 0,
+		"account_type": "Receivable"}, "account") or frappe.get_cached_value("Company", company, "default_receivable_account")
+	cc = VENEER_CC if frappe.db.exists("Cost Center", VENEER_CC) else None
+	name = frappe.db.get_value("Customer", customer, "customer_name") or customer
+	pe = frappe.get_doc({
+		"doctype": "Payment Entry", "payment_type": "Pay", "company": company, "posting_date": on,
+		"mode_of_payment": mop, "party_type": "Customer", "party": customer,
+		"paid_from": paid_from, "paid_to": account, "paid_amount": amount, "received_amount": amount,
+		"reference_no": reference or None, "reference_date": on if reference else None, "cost_center": cc,
+		"custom_remarks": 1,
+		"remarks": "{0} Credit wapis: Rs {1} {2} ko {3} diye - by {4}".format(SCAN_TAG, frappe.utils.fmt_money(amount, precision=0),
+			name, "cash" if mode == "cash" else "bank se", _user_label(frappe.session.user)),
+	})
+	pe.flags.ignore_permissions = True
+	pe.insert()
+	_save_picture(image, None, "Payment Entry", pe.name)
+	pe.submit()
+	_reconcile(customer, company, account, pe.name)
+	return {"name": pe.name, "credit": _customer_credit(customer)}
 
 
 @frappe.whitelist()
