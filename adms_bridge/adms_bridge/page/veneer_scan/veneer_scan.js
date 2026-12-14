@@ -177,12 +177,18 @@ class VeneerScan {
 					${pool.some((l) => (l.bundles || []).length) ? `<button class="btn btn-success btn-sm vs-alldone" data-p="${i}">${__("Kaam ho gaya (poora project)")}</button>` : ""}</div></div>` : "";
 			const pbtn = owner && p.money && p.money.due > 0.99 ? `<button class="btn btn-success btn-sm vs-ppay" data-p="${i}">💰 ${__("Payment")}</button>
 				<button class="btn btn-default btn-sm vs-pdisc" data-p="${i}">🏷️ ${__("Discount")}</button>` : "";
+			// owner: the customer's loose money (advance / extra paid earlier, not tied to anything) can be joined here
+			const credit_html = owner && flt(p.credit) > 0.99 ? `<div class="vs-card" style="border-left:4px solid var(--green-500);margin-top:6px">
+				💰 ${__("Customer ka khula paisa")}: <b>${format_currency(p.credit)}</b>
+				<div class="vs-muted"><small>${__("Pehle aaya advance / zyada paisa jo kisi project ya bill se nahi juda")}</small></div>
+				<button class="btn btn-success btn-sm vs-plink" data-p="${i}" style="margin-top:4px">📎 ${__("Is project se jorein")}</button></div>` : "";
 			const nl = (p.lines || []).length;
 			return `<div class="vs-pc vs-tone-${this.proj_status(p).tone}">
 				${this.proj_head(p)}
 				<div class="vs-pc-body">
 					${this.steps_html(p)}
 					${this.money_html(p)}
+					${credit_html}
 					${(p.warnings || []).map((w) => `<div class="vs-warn-txt">⚠ ${this.esc(w)}</div>`).join("")}
 					${nl ? `<div class="vs-pc-lbl">${__("Kaam")} (${nl})</div>` : ""}
 					${allbtn}
@@ -201,6 +207,10 @@ class VeneerScan {
 		});
 		$list.find(".vs-close").on("click", (e) => this.close_project(rows[cint($(e.currentTarget).attr("data-p"))]));
 		$list.find(".vs-ppay").on("click", (e) => this.project_pay(rows[cint($(e.currentTarget).attr("data-p"))]));
+		$list.find(".vs-plink").on("click", (e) => {
+			const p = rows[cint($(e.currentTarget).attr("data-p"))];
+			this.link_dialog(p.customer, () => (reload ? reload() : this.render()), { project: p.project, project_name: p.project_name });
+		});
 		$list.find(".vs-allscan").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
 			const pool = p.lines.filter((l) => l.can_scan);
@@ -1308,7 +1318,7 @@ class VeneerScan {
 	}
 
 	// owner: join a customer's loose money with one of his bills or open projects, so it stops showing as credit
-	link_dialog(customer, after) {
+	link_dialog(customer, after, fixed) {
 		Promise.all([
 			frappe.call({ method: VS_API + "customer_credit", args: { customer } }),
 			frappe.call({ method: VS_API + "link_targets", args: { customer } }),
@@ -1316,7 +1326,8 @@ class VeneerScan {
 			const vs = ((a.message || {}).vouchers || []).filter((v) => v.kind === "credit");
 			const t = b.message || {};
 			if (!vs.length) { frappe.msgprint(__("Is customer ka koi khula credit nahi.")); return; }
-			const targets = [...(t.bills || []).map((x) => ({ k: "Sales Invoice|" + x.name,
+			const targets = fixed ? [{ k: "Project|" + fixed.project, label: `${__("Project")}: ${fixed.project} · ${fixed.project_name || ""}` }]
+				: [...(t.bills || []).map((x) => ({ k: "Sales Invoice|" + x.name,
 					label: `${__("Bill")}: ${x.name} · ${frappe.datetime.str_to_user(x.posting_date)} · ${__("baqi")} ${format_currency(x.outstanding_amount)}` })),
 				...(t.projects || []).map((x) => ({ k: "Project|" + x.name, label: `${__("Project")}: ${x.name} · ${x.project_name}` }))];
 			if (!targets.length) { frappe.msgprint(__("Is customer ka koi khula bill ya project nahi.")); return; }
@@ -1326,7 +1337,7 @@ class VeneerScan {
 				fields: [
 					{ fieldtype: "Select", fieldname: "v", label: __("Kaun sa paisa?"), options: vs.map(vlabel).join("\n"), default: vlabel(vs[0]), reqd: 1 },
 					{ fieldtype: "Select", fieldname: "t", label: __("Kis ke saath jorna hai?"), options: targets.map((x) => x.label).join("\n"), default: targets[0].label, reqd: 1 },
-					{ fieldtype: "HTML", fieldname: "h", options: `<div class="vs-muted"><small>${__("Bill chunein to paisa us bill par lag jayega. Project chunein to ye us project ka advance ban jayega aur bill bante waqt us mein lagega.")}</small></div>` },
+					{ fieldtype: "HTML", fieldname: "h", options: `<div class="vs-muted"><small>${__("Bill chunein to paisa us bill par lag jayega. Project chunein to pehle us project ke baqi bill par lagega, bacha hua project ka advance ban jayega.")}</small></div>` },
 				],
 				primary_action_label: __("Jorein"),
 				primary_action: (val) => {

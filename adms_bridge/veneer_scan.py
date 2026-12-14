@@ -359,6 +359,8 @@ def _project_card(p, owner, detail=True):
 	}
 	if owner:
 		card["money"] = money
+		# the customer's loose money (an advance or extra payment not tied to any project / bill): can be joined here
+		card["credit"] = _customer_credit(sos[0].customer)["free"] if p.status != "Completed" else 0
 		card["draft_bills"] = frappe.get_all("Sales Invoice", filters={"project": p.name, "docstatus": 0, "is_return": 0},
 			fields=["name", "rounded_total", "grand_total"])
 	if detail:
@@ -2061,16 +2063,30 @@ def link_credit(voucher_type, voucher, target_type, target):
 			frappe.throw(_("Ye paisa is bill par nahi lag saka."))
 		msg = _("Rs {0} bill {1} par lag gaye").format(frappe.utils.fmt_money(amt, precision=0), si.name)
 	elif target_type == "Project":
-		if voucher_type != "Payment Entry":
-			frappe.throw(_("Sirf payment ko project se joda ja sakta hai; is ko bill par lagayein."))
 		if frappe.db.get_value("Project", target, "status") != "Open":
 			frappe.throw(_("Project open nahi."))
-		amt = v.amount
-		frappe.db.set_value("Payment Entry", voucher, "project", target, update_modified=False)
-		frappe.db.sql("""update `tabGL Entry` set project = %s where voucher_type = 'Payment Entry' and voucher_no = %s""", (target, voucher))
-		frappe.get_doc("Payment Entry", voucher).add_comment("Comment", "{0} Project {1} se joda by {2}".format(
+		sos = _project_sos(target)
+		if not any(so.customer == customer for so in sos):
+			frappe.throw(_("Ye project is customer ka nahi."))
+		# the project's submitted bills with money due take it first; what is left becomes the project's advance
+		put = 0
+		for b in frappe.get_all("Sales Invoice", filters={"project": target, "customer": customer, "docstatus": 1, "is_return": 0,
+				"outstanding_amount": [">", 0.009]}, fields=["name", "company", "debit_to"], order_by="posting_date asc"):
+			put += _reconcile(customer, b.company, b.debit_to, b.name, only={voucher})
+		left = flt(v.amount - put, 2)
+		tagged = 0
+		if left > 0.99:
+			if voucher_type != "Payment Entry":
+				if not put:
+					frappe.throw(_("Is project ka koi bill baqi nahi; return / journal ka paisa sirf bill par lag sakta hai."))
+			else:
+				frappe.db.set_value("Payment Entry", voucher, "project", target, update_modified=False)
+				frappe.db.sql("""update `tabGL Entry` set project = %s where voucher_type = 'Payment Entry' and voucher_no = %s""", (target, voucher))
+				tagged = left
+		frappe.get_doc(voucher_type, voucher).add_comment("Comment", "{0} Project {1} se joda by {2}".format(
 			SCAN_TAG, target, _user_label(frappe.session.user)))
-		msg = _("Rs {0} project {1} ka advance ban gaye").format(frappe.utils.fmt_money(amt, precision=0), target)
+		amt = flt(put + tagged, 2)
+		msg = _("Rs {0} project {1} se jud gaye").format(frappe.utils.fmt_money(amt, precision=0), target)
 	else:
 		frappe.throw(_("Bill ya project chunein."))
 	return {"message": msg, "credit": _customer_credit(customer, vouchers=True)}
