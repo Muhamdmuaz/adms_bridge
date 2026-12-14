@@ -375,7 +375,8 @@ class VeneerScan {
 	render_customers($list, rows) {
 		$list.html(rows.map((c, i) => `<div class="vs-card vs-tap" data-i="${i}">
 			<b>${this.cname(c.customer_name, c.customer_ur)}</b> <span class="vs-muted">${this.esc(c.name)}</span>
-			${flt(c.credit) > 0.99 ? ` <span class="indicator-pill green">${__("Credit")} ${format_currency(c.credit)}</span>` : ""}</div>`).join(""));
+			${flt(c.credit) > 0.99 ? ` <span class="indicator-pill green">${__("Credit")} ${format_currency(c.credit)}</span>` : ""}
+			${flt(c.advance) > 0.99 ? ` <span class="indicator-pill blue">${__("Project advance")} ${format_currency(c.advance)}</span>` : ""}</div>`).join(""));
 		$list.find(".vs-tap").on("click", (e) => {
 			this.target = rows[cint($(e.currentTarget).attr("data-i"))];
 			this.lines = [];
@@ -401,10 +402,12 @@ class VeneerScan {
 				<div class="vs-target-line">${t.line.text.map((x) => this.esc(x)).join("<br>")}</div>
 				<div><small>${this.esc(t.line.item_code)} &middot; ${this.num(t.line.qty)} ${this.esc(t.line.uom)} &middot; ${this.esc(t.line.so)}</small></div></div>`;
 		}
-		const cr = flt(this.target.credit);
+		const cr = flt(this.target.credit), ad = flt(this.target.advance);
+		const owner = frappe.user.has_role("System Manager");
 		return `<div class="vs-target vs-green-bg"><div><b>${__("Sale")}: ${this.cname(this.target.customer_name, this.target.customer_ur)}</b> <span>${this.esc(this.target.name)}</span></div>
-			${cr > 0.99 ? `<div>${__("Customer ka credit")}: <b>${format_currency(cr)}</b>${frappe.user.has_role("System Manager")
-				? ` <button class="btn btn-xs btn-default vs-refund">${__("Wapis bhejein")}</button>` : ""}</div>` : ""}</div>`;
+			${cr > 0.99 ? `<div>${__("Customer ka credit")}: <b>${format_currency(cr)}</b>${owner
+				? ` <button class="btn btn-xs btn-default vs-refund">${__("Wapis bhejein")}</button> <button class="btn btn-xs btn-default vs-link">${__("Project/Bill se jorein")}</button>` : ""}</div>` : ""}
+			${ad > 0.99 ? `<div><small>${__("Project advance")}: ${format_currency(ad)}</small></div>` : ""}</div>`;
 	}
 
 	// ------------------------------------------------------------ scan
@@ -427,9 +430,9 @@ class VeneerScan {
 			else go();
 		});
 		this.$root.find(".vs-scan").on("click", () => this.open_camera());
-		this.$root.find(".vs-refund").on("click", () => this.refund_dialog(this.target.name, flt(this.target.credit), (c) => {
-			this.target.credit = c.net; this.render();
-		}));
+		const upd = (c) => { this.target.credit = c.free; this.target.advance = c.advance; this.render(); };
+		this.$root.find(".vs-refund").on("click", () => this.refund_dialog(this.target.name, flt(this.target.credit), upd));
+		this.$root.find(".vs-link").on("click", () => this.link_dialog(this.target.name, upd));
 		const open = () => { const v = this.$root.find(".vs-code").val(); if (v) this.lookup(v); };
 		this.$root.find(".vs-open").on("click", open);
 		this.$root.find(".vs-code").on("keydown", (e) => { if (e.key === "Enter") open(); });
@@ -1274,17 +1277,18 @@ class VeneerScan {
 			const c = r.message || {};
 			const $b = this.$root.find(".vs-credit-box");
 			if (!$b.length || this.bill !== h) return;
-			const open = flt(c.open), net = flt(c.net);
-			if (open <= 0.99 && net <= 0.99) { $b.empty(); return; }
+			const free = flt(c.free), adv = flt(c.advance);
+			if (free <= 0.99 && adv <= 0.99) { $b.empty(); return; }
 			$b.html(`<div class="vs-card" style="border-left:4px solid var(--green-500)">
-				<div>💰 ${__("Customer ka credit")}: <b>${format_currency(due > 0.99 ? open : net)}</b></div>
-				<div class="vs-muted"><small>${__("Pehle zyada aaye paise / advance / return jo abhi kisi bill mein nahi lage")}</small></div>
-				${due > 0.99 && open > 0.99 ? `<button class="btn btn-success btn-sm vs-cadj" style="width:100%;margin-top:6px">${__("Credit se adjust karein")}<br>
-					<small>${__("Is bill mein {0} lag jayenge, naya paisa nahi", [format_currency(Math.min(open, due))])}</small></button>` : ""}
-				${due <= 0.99 && net > 0.99 ? `<div class="vs-btns" style="margin-top:6px">
-					${owner ? `<button class="btn btn-default btn-sm vs-cref" style="flex:1">${__("Wapis bhejein")}</button>` : ""}
-					<button class="btn btn-default btn-sm vs-ckeep" style="flex:1">${__("Credit hi rehne dein")}</button></div>`
-				: (due <= 0.99 ? "" : "")}</div>`);
+				${free > 0.99 ? `<div>💰 ${__("Customer ka credit")}: <b>${format_currency(free)}</b></div>
+					<div class="vs-muted"><small>${__("Pehle zyada aaye paise / advance / return jo abhi kisi bill mein nahi lage")}</small></div>` : ""}
+				${adv > 0.99 ? `<div>📁 ${__("Project advance")}: <b>${format_currency(adv)}</b> <small>(${(c.projects || []).map((x) => this.esc(x)).join(", ")})</small></div>` : ""}
+				${due > 0.99 ? `<button class="btn btn-success btn-sm vs-cadj" style="width:100%;margin-top:6px">${__("Credit se adjust karein")}<br>
+					<small>${__("Customer ka credit aur is bill ke project ka advance is bill mein lagega, naya paisa nahi")}</small></button>` : ""}
+				${free > 0.99 && (due <= 0.99 || owner) ? `<div class="vs-btns" style="margin-top:6px">
+					${owner ? `<button class="btn btn-default btn-sm vs-cref" style="flex:1">${__("Wapis bhejein")}</button>
+						<button class="btn btn-default btn-sm vs-clink" style="flex:1">${__("Project/Bill se jorein")}</button>` : ""}
+					${due <= 0.99 ? `<button class="btn btn-default btn-sm vs-ckeep" style="flex:1">${__("Credit hi rehne dein")}</button>` : ""}</div>` : ""}</div>`);
 			$b.find(".vs-cadj").on("click", () => frappe.confirm(__("{0} ka credit bill {1} par lagayein?", [this.esc(h.customer_name), h.name]), () =>
 				frappe.call({ method: VS_API + "adjust_credit", args: { invoice: h.name }, freeze: true }).then((x) => {
 					const m = x.message;
@@ -1294,11 +1298,50 @@ class VeneerScan {
 					this.pay_state = null;
 					this.render();
 				})));
-			$b.find(".vs-cref").on("click", () => this.refund_dialog(h.customer, Math.min(open, net), () => this.render()));
+			$b.find(".vs-cref").on("click", () => this.refund_dialog(h.customer, free, () => this.render()));
+			$b.find(".vs-clink").on("click", () => this.link_dialog(h.customer, () => { this.pay_state = null; this.render(); }));
 			$b.find(".vs-ckeep").on("click", () => {
 				frappe.show_alert({ message: __("Credit customer ke khate mein rahega, agle bill mein kaam aayega."), indicator: "blue" }, 5);
 				this.reset(); this.render();
 			});
+		});
+	}
+
+	// owner: join a customer's loose money with one of his bills or open projects, so it stops showing as credit
+	link_dialog(customer, after) {
+		Promise.all([
+			frappe.call({ method: VS_API + "customer_credit", args: { customer } }),
+			frappe.call({ method: VS_API + "link_targets", args: { customer } }),
+		]).then(([a, b]) => {
+			const vs = ((a.message || {}).vouchers || []).filter((v) => v.kind === "credit");
+			const t = b.message || {};
+			if (!vs.length) { frappe.msgprint(__("Is customer ka koi khula credit nahi.")); return; }
+			const targets = [...(t.bills || []).map((x) => ({ k: "Sales Invoice|" + x.name,
+					label: `${__("Bill")}: ${x.name} · ${frappe.datetime.str_to_user(x.posting_date)} · ${__("baqi")} ${format_currency(x.outstanding_amount)}` })),
+				...(t.projects || []).map((x) => ({ k: "Project|" + x.name, label: `${__("Project")}: ${x.name} · ${x.project_name}` }))];
+			if (!targets.length) { frappe.msgprint(__("Is customer ka koi khula bill ya project nahi.")); return; }
+			const vlabel = (v) => `${v.vn} · ${v.date ? frappe.datetime.str_to_user(v.date) : ""} · ${format_currency(v.amount)}${v.ref ? " · " + v.ref : ""}`;
+			const d = new frappe.ui.Dialog({
+				title: __("Project/Bill se jorein"),
+				fields: [
+					{ fieldtype: "Select", fieldname: "v", label: __("Kaun sa paisa?"), options: vs.map(vlabel).join("\n"), default: vlabel(vs[0]), reqd: 1 },
+					{ fieldtype: "Select", fieldname: "t", label: __("Kis ke saath jorna hai?"), options: targets.map((x) => x.label).join("\n"), default: targets[0].label, reqd: 1 },
+					{ fieldtype: "HTML", fieldname: "h", options: `<div class="vs-muted"><small>${__("Bill chunein to paisa us bill par lag jayega. Project chunein to ye us project ka advance ban jayega aur bill bante waqt us mein lagega.")}</small></div>` },
+				],
+				primary_action_label: __("Jorein"),
+				primary_action: (val) => {
+					const v = vs.find((x) => vlabel(x) === val.v), tg = targets.find((x) => x.label === val.t);
+					if (!v || !tg) return;
+					const [tt, tn] = tg.k.split("|");
+					frappe.call({ method: VS_API + "link_credit", freeze: true, args: { voucher_type: v.vt, voucher: v.vn, target_type: tt, target: tn } }).then((r) => {
+						if (!r.message) return;
+						d.hide();
+						frappe.show_alert({ message: r.message.message, indicator: "green" }, 6);
+						if (after) after(r.message.credit);
+					});
+				},
+			});
+			d.show();
 		});
 	}
 

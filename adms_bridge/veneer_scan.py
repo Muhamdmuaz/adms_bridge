@@ -560,7 +560,10 @@ def customers(txt=None):
 		bal = dict(frappe.db.sql("""select party, sum(debit - credit) from `tabGL Entry`
 			where party_type = 'Customer' and is_cancelled = 0 and party in %(p)s group by party""", {"p": [r.name for r in rows]}))
 		for r in rows:
-			r["credit"] = max(flt(-flt(bal.get(r.name)), 2), 0)
+			r["credit"] = r["advance"] = 0
+			if flt(bal.get(r.name)) < -0.99:
+				c = _customer_credit(r.name)
+				r["credit"], r["advance"] = c["free"], c["advance"]
 	return rows
 
 
@@ -1862,24 +1865,56 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 # pay it back (owner). Credit = the customer's money we hold: paid more than a bill, an advance, a return.
 
 def _credit_vouchers(customer):
-	"""Vouchers holding the customer's money not yet used on a bill: [(voucher type, voucher, amount)]."""
+	"""Vouchers holding the customer's money not yet used on a bill. kind 'advance' = paid for an open project
+	(against its open Sales Order, or tagged with the open project); kind 'credit' = free money (paid more, old
+	advance, return)."""
 	rows = frappe.db.sql("""select against_voucher_type as vt, against_voucher_no as vn, sum(amount) as amt
 		from `tabPayment Ledger Entry`
 		where party_type = 'Customer' and party = %s and delinked = 0 and account_type = 'Receivable'
 		group by against_voucher_type, against_voucher_no having sum(amount) < -0.009""", (customer,), as_dict=True)
-	return [(r.vt, r.vn, flt(-flt(r.amt), 2)) for r in rows]
+	pes = [r.vn for r in rows if r.vt == "Payment Entry"]
+	so_of, pe_info = {}, {}
+	if pes:
+		for x in frappe.db.sql("""select r.parent, r.reference_name from `tabPayment Entry Reference` r
+			join `tabSales Order` so on so.name = r.reference_name
+			where r.parenttype = 'Payment Entry' and r.reference_doctype = 'Sales Order' and r.parent in %(p)s
+				and so.docstatus = 1 and so.status not in ('Completed', 'Closed', 'Cancelled')""", {"p": pes}, as_dict=True):
+			so_of[x.parent] = x.reference_name
+		for x in frappe.get_all("Payment Entry", filters={"name": ["in", pes]}, fields=["name", "project", "posting_date", "reference_no"]):
+			pe_info[x.name] = x
+	out = []
+	for r in rows:
+		pe = pe_info.get(r.vn) or {}
+		so = so_of.get(r.vn)
+		project = pe.get("project") or (frappe.db.get_value("Sales Order", so, "project") if so else None)
+		open_project = bool(project) and frappe.db.get_value("Project", project, "status") == "Open"
+		kind = "advance" if (so or open_project) else "credit"
+		out.append(frappe._dict(vt=r.vt, vn=r.vn, amount=flt(-flt(r.amt), 2), kind=kind,
+			project=project if kind == "advance" else None, so=so,
+			date=pe.get("posting_date") or frappe.db.get_value(r.vt, r.vn, "posting_date"), ref=pe.get("reference_no")))
+	return out
 
 
-def _customer_credit(customer):
-	"""open: the customer's unused money that can go on a bill; net: what we owe him after all his bills."""
+def _customer_credit(customer, vouchers=False):
+	"""free: the customer's money not tied to anything (shown as Credit, can be paid back); advance: paid for an
+	open project; open: both, what can go on a bill; net: what we owe him after all his bills."""
 	bal = flt(frappe.db.sql("""select sum(debit - credit) from `tabGL Entry`
 		where party_type = 'Customer' and party = %s and is_cancelled = 0""", (customer,))[0][0])
-	return {"open": flt(sum(v[2] for v in _credit_vouchers(customer)), 2), "net": max(flt(-bal, 2), 0)}
+	vs = _credit_vouchers(customer)
+	free = flt(sum(v.amount for v in vs if v.kind == "credit"), 2)
+	adv = flt(sum(v.amount for v in vs if v.kind == "advance"), 2)
+	net = max(flt(-bal, 2), 0)
+	out = {"open": flt(free + adv, 2), "free": min(free, net), "advance": adv, "net": net,
+		"projects": sorted({v.project for v in vs if v.project})}
+	if vouchers:
+		out["vouchers"] = [{"vt": v.vt, "vn": v.vn, "amount": v.amount, "kind": v.kind, "project": v.project,
+			"date": str(v.date or ""), "ref": v.ref} for v in vs]
+	return out
 
 
-def _reconcile(customer, company, account, target):
+def _reconcile(customer, company, account, target, only=None):
 	"""ERPNext's Payment Reconciliation: put the customer's unused money on `target` (a bill, or the Payment Entry
-	that paid money back). Returns the amount put on it."""
+	that paid money back); `only` limits which vouchers' money is used. Returns the amount put on it."""
 	prev = frappe.flags.ignore_permissions
 	frappe.flags.ignore_permissions = True
 	try:
@@ -1890,7 +1925,7 @@ def _reconcile(customer, company, account, target):
 		pr.receivable_payable_account = account
 		pr.get_unreconciled_entries()
 		inv = [x.as_dict() for x in pr.invoices if x.invoice_number == target]
-		pay = [x.as_dict() for x in pr.payments]
+		pay = [x.as_dict() for x in pr.payments if only is None or x.reference_name in only]
 		if not inv or not pay:
 			return 0
 		pr.allocate_entries({"payments": pay, "invoices": inv})
@@ -1905,7 +1940,7 @@ def _reconcile(customer, company, account, target):
 @frappe.whitelist()
 def customer_credit(customer):
 	_check_role()
-	return _customer_credit(customer)
+	return _customer_credit(customer, vouchers=_is_owner())
 
 
 @frappe.whitelist()
@@ -1917,9 +1952,10 @@ def adjust_credit(invoice):
 		frappe.throw(_("Pehle bill submit karein."))
 	if flt(si.outstanding_amount) <= 0.009:
 		frappe.throw(_("Is bill par kuch baqi nahi."))
-	if not _credit_vouchers(si.customer):
+	use = {v.vn for v in _credit_vouchers(si.customer) if v.kind == "credit" or (si.project and v.project == si.project)}
+	if not use:
 		frappe.throw(_("Is customer ka koi credit nahi."))
-	amt = _reconcile(si.customer, si.company, si.debit_to, si.name)
+	amt = _reconcile(si.customer, si.company, si.debit_to, si.name, only=use)
 	if not amt:
 		frappe.throw(_("Credit is bill par nahi lag saka."))
 	if not _is_owner():
@@ -1941,7 +1977,7 @@ def refund_credit(customer, mode, amount, reference=None, posting_date=None, ima
 		frappe.throw(_("Customer chunein."))
 	amount = flt(amount, 2)
 	c = _customer_credit(customer)
-	room = min(c["open"], c["net"])
+	room = c["free"]
 	if amount <= 0:
 		frappe.throw(_("Amount likhein."))
 	if amount > room + 0.01:
@@ -1980,8 +2016,64 @@ def refund_credit(customer, mode, amount, reference=None, posting_date=None, ima
 	pe.insert()
 	_save_picture(image, None, "Payment Entry", pe.name)
 	pe.submit()
-	_reconcile(customer, company, account, pe.name)
+	_reconcile(customer, company, account, pe.name, only={v.vn for v in _credit_vouchers(customer) if v.kind == "credit"})
 	return {"name": pe.name, "credit": _customer_credit(customer)}
+
+
+@frappe.whitelist()
+def link_targets(customer):
+	"""Owner: where a customer's loose money can be joined - his bills with money due, and his open projects."""
+	_check_role()
+	bills = frappe.get_all("Sales Invoice", filters={"customer": customer, "docstatus": 1, "is_return": 0, "outstanding_amount": [">", 0.99]},
+		fields=["name", "posting_date", "outstanding_amount", "project"], order_by="posting_date asc")
+	projects = frappe.db.sql("""select distinct p.name, p.project_name from `tabProject` p
+		left join `tabSales Order` so on so.project = p.name and so.docstatus = 1
+		where p.status = 'Open' and (p.customer = %(c)s or so.customer = %(c)s) order by p.creation desc""", {"c": customer}, as_dict=True)
+	return {"bills": bills, "projects": projects}
+
+
+@frappe.whitelist()
+def link_credit(voucher_type, voucher, target_type, target):
+	"""Owner: join a customer's loose money with one of his bills (it is put on the bill) or one of his open
+	projects (the payment is tagged with the project, so it counts as that project's advance)."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Ye sirf owner kar sakta hai."), frappe.PermissionError)
+	if voucher_type == "Payment Entry":
+		customer = frappe.db.get_value("Payment Entry", voucher, "party")
+	elif voucher_type == "Sales Invoice":
+		customer = frappe.db.get_value("Sales Invoice", voucher, "customer")
+	elif voucher_type == "Journal Entry":
+		customer = frappe.db.get_value("Journal Entry Account", {"parent": voucher, "party_type": "Customer"}, "party")
+	else:
+		customer = None
+	if not customer:
+		frappe.throw(_("Ye entry kisi customer ki nahi."))
+	v = next((x for x in _credit_vouchers(customer) if x.vt == voucher_type and x.vn == voucher), None)
+	if not v:
+		frappe.throw(_("Is entry mein koi bacha hua paisa nahi."))
+	if target_type == "Sales Invoice":
+		si = frappe.get_doc("Sales Invoice", target)
+		if si.customer != customer or si.docstatus != 1 or flt(si.outstanding_amount) <= 0.009:
+			frappe.throw(_("Ye bill is customer ka nahi, ya is par kuch baqi nahi."))
+		amt = _reconcile(customer, si.company, si.debit_to, si.name, only={voucher})
+		if not amt:
+			frappe.throw(_("Ye paisa is bill par nahi lag saka."))
+		msg = _("Rs {0} bill {1} par lag gaye").format(frappe.utils.fmt_money(amt, precision=0), si.name)
+	elif target_type == "Project":
+		if voucher_type != "Payment Entry":
+			frappe.throw(_("Sirf payment ko project se joda ja sakta hai; is ko bill par lagayein."))
+		if frappe.db.get_value("Project", target, "status") != "Open":
+			frappe.throw(_("Project open nahi."))
+		amt = v.amount
+		frappe.db.set_value("Payment Entry", voucher, "project", target, update_modified=False)
+		frappe.db.sql("""update `tabGL Entry` set project = %s where voucher_type = 'Payment Entry' and voucher_no = %s""", (target, voucher))
+		frappe.get_doc("Payment Entry", voucher).add_comment("Comment", "{0} Project {1} se joda by {2}".format(
+			SCAN_TAG, target, _user_label(frappe.session.user)))
+		msg = _("Rs {0} project {1} ka advance ban gaye").format(frappe.utils.fmt_money(amt, precision=0), target)
+	else:
+		frappe.throw(_("Bill ya project chunein."))
+	return {"message": msg, "credit": _customer_credit(customer, vouchers=True)}
 
 
 @frappe.whitelist()
