@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.27): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.31): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -9,6 +9,11 @@ The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
   Required Items), which is created from the Sales Order when it does not exist yet. A submitted Work Order
   is never changed from here.
 - Sale: a draft Sales Invoice is made for the customer with one row per bundle; the rate is left for the owner.
+- Veneer given with a project (a Sales Order line whose item is a bundle veneer): the scanned pieces go on a
+  draft Delivery Note for that line (reserved like the rest) and leave stock when the line is delivered.
+  A line of Waste-Veneer is delivered from the Veneer Department's waste stock.
+- New project: Project + Sales Order (submitted) + bill in one go. The owner's and a manager's bill is submitted
+  at once; anyone else's stays a draft for the owner.
 """
 import base64
 import html
@@ -22,6 +27,10 @@ from frappe.utils import cint, flt, nowdate, strip_html
 
 ALLOWED_ROLES = ("System Manager", "Stock User", "Stock Manager", "Manufacturing User", "Manufacturing Manager")
 VENEER_CC = "Veneer Department - UTPL"
+# staff trusted with project money: they see what each project is owed and submit project bills (e.g. Yaqoob)
+MANAGER_ROLE = "Veneer Scan Manager"
+FG_WAREHOUSE = "Finished Goods - UTPL"
+VENEER_WAREHOUSE = "Veneer Department - UTPL"
 
 
 # ---------------------------------------------------------------- helpers
@@ -88,6 +97,16 @@ def reserved_for(batch, exclude=None):
 	):
 		if r[0] != exclude:
 			out.append({"doctype": "Sales Invoice", "name": r[0], "sqft": flt(r[1], 3)})
+	# veneer put on a project line to be given to the customer: a draft Delivery Note holds it
+	for r in frappe.db.sql(
+		"""select d.name, sum(i.stock_qty) from `tabDelivery Note Item` i
+		join `tabDelivery Note` d on d.name = i.parent
+		where i.batch_no = %s and d.docstatus = 0 and d.is_return = 0
+		group by d.name""",
+		(batch,),
+	):
+		if r[0] != exclude:
+			out.append({"doctype": "Delivery Note", "name": r[0], "sqft": flt(r[1], 3)})
 	return out
 
 
@@ -296,10 +315,68 @@ def _delivery_gate(project, due):
 	return "need"
 
 
+def _is_manager():
+	"""The owner, or staff given the Veneer Scan Manager role: they see project money and submit project bills."""
+	roles = frappe.get_roles()
+	return "System Manager" in roles or MANAGER_ROLE in roles
+
+
+def _veneer_kind(item_code):
+	"""A Sales Order line that gives veneer itself to the customer: 'bundle' (a veneer kept per bundle, picked by
+	scanning) or 'waste' (Waste-Veneer, from the Veneer Department). Anything else: None."""
+	if item_code == WASTE_ITEM:
+		return "waste"
+	if frappe.get_cached_value("Item", item_code, "has_batch_no") and not frappe.get_cached_value("Item", item_code, "default_bom"):
+		return "bundle"
+	return None
+
+
+def _left_tolerance(item_code, qty):
+	"""Veneer given by whole pieces never comes out to the exact SQFT of its line: a small remainder counts as delivered."""
+	return max(0.25, 0.02 * flt(qty)) if _veneer_kind(item_code) else 0.001
+
+
+def _so_open_lines(so_name):
+	"""Stock lines of a Sales Order still to be delivered (veneer lines allow a small remainder)."""
+	out = []
+	for it in frappe.get_all("Sales Order Item", filters={"parent": so_name, "parenttype": "Sales Order"},
+			fields=["name", "item_code", "qty", "delivered_qty"]):
+		if not frappe.get_cached_value("Item", it.item_code, "is_stock_item"):
+			continue
+		if flt(it.qty) - flt(it.delivered_qty) > _left_tolerance(it.item_code, it.qty):
+			out.append(it)
+	return out
+
+
+def _so_delivered(so):
+	return flt(so.per_delivered) >= 99.99 or not _so_open_lines(so.name)
+
+
+def _veneer_draft_dn(so_item):
+	"""The draft Delivery Note holding the veneer scanned for this Sales Order line, if any."""
+	r = frappe.db.sql("""select i.parent from `tabDelivery Note Item` i join `tabDelivery Note` d on d.name = i.parent
+		where i.so_detail = %s and d.docstatus = 0 and d.is_return = 0 order by d.creation limit 1""", (so_item,))
+	return r[0][0] if r else None
+
+
+def _veneer_attached(so_item):
+	"""Bundles scanned for a veneer line, still waiting for delivery (rows of its draft Delivery Note)."""
+	rows = frappe.db.sql("""select i.batch_no as bundle_id, i.item_code, sum(i.stock_qty) as sqft,
+			sum(ifnull(i.custom_pieces, 0)) as pieces
+		from `tabDelivery Note Item` i join `tabDelivery Note` d on d.name = i.parent
+		where i.so_detail = %s and d.docstatus = 0 and d.is_return = 0 and ifnull(i.batch_no, '') != ''
+		group by i.batch_no, i.item_code order by min(i.idx)""", (so_item,), as_dict=True)
+	for r in rows:
+		r.bundle_no = frappe.db.get_value("Batch", r.bundle_id, "custom_bundle_no") or ""
+		r.sqft, r.pieces = flt(r.sqft, 3), flt(r.pieces, 1)
+	return rows
+
+
 def _project_card(p, owner, detail=True):
 	sos = _project_sos(p.name)
 	if not sos:
 		return None
+	manager = owner or _is_manager()
 	lines, warnings = [], []
 	for s in sos:
 		for it in frappe.get_all(
@@ -321,48 +398,65 @@ def _project_card(p, owner, detail=True):
 			if bom and delivered > produced + 0.01:
 				warnings.append(_("{0}: {1} {2} deliver hua, lekin kaam (Work Order) sirf {3} ka darj hai").format(
 					(text[0] if text else it.item_code), frappe.format(delivered), it.uom, frappe.format(produced)))
+			pending = max(flt(it.qty) - delivered, 0)
+			veneer = None if bom else _veneer_kind(it.item_code)
+			attached = _veneer_attached(it.name) if veneer == "bundle" else []
+			att_sqft = flt(sum(a.sqft for a in attached), 3)
+			cf = flt(it.conversion_factor) or 1
 			lines.append({
 				"so": s.name, "so_item": it.name, "item_code": it.item_code, "text": text,
 				"qty": flt(it.qty, 3), "uom": it.uom, "has_bom": bool(bom),
 				"can_scan": bool(bom) and s.status != "Completed" and not any(w.docstatus == 1 for w in wos),
 				"complete_wo": next((w.name for w in wos if (w.docstatus == 0 and bundles)
 					or (w.docstatus == 1 and w.status in ("Not Started", "In Process"))), None),
-				"pending": max(flt(it.qty) - delivered, 0),
+				"pending": pending,
+				"left_ok": pending <= _left_tolerance(it.item_code, it.qty),
 				"produced": flt(produced, 3), "delivered": flt(delivered, 3),
 				"work_done": (not bom) or produced >= flt(it.qty) - 0.01,
 				"work_orders": [{"name": w.name, "docstatus": w.docstatus, "status": w.status} for w in wos],
 				"bundles": bundles,
+				# veneer given to the customer: bundles scanned onto the line (draft Delivery Note) / from waste stock
+				"veneer": veneer,
+				"attached": attached,
+				"attached_sqft": att_sqft,
+				"need_sqft": flt(pending * cf, 3),
+				"can_attach": veneer == "bundle" and p.status != "Completed" and s.status not in ("Completed", "Closed")
+					and pending > _left_tolerance(it.item_code, it.qty),
 			})
 	money = _project_money(p.name, sos)
 	scan = [l for l in lines if l["has_bom"]]
-	delivered = all(flt(s.per_delivered) >= 99.99 for s in sos)
+	vlines = [l for l in lines if l["veneer"] == "bundle"]
+	delivered = all(_so_delivered(s) for s in sos)
 	some_delivered = any(flt(s.per_delivered) > 0 for s in sos)
+	veneer_ready = all(l["left_ok"] or l["attached_sqft"] >= l["need_sqft"] - _left_tolerance(l["item_code"], l["qty"]) for l in vlines)
 	state = {
-		"maal": "done" if (not scan or any(l["bundles"] or l["work_orders"] for l in scan)) else "todo",
+		"maal": "done" if ((not scan or any(l["bundles"] or l["work_orders"] for l in scan)) and veneer_ready) else "todo",
 		"kaam": "done" if all(l["work_done"] for l in scan) else ("warn" if warnings else "todo"),
 		"delivery": "done" if delivered else ("part" if some_delivered else "todo"),
 		"bill": "done" if money["fully_billed"] else "todo",
 		"paise": "done" if money["due"] <= 0.99 else "todo",
 		"complete": "done" if p.status == "Completed" else "todo",
 	}
-	steps = [{"key": k, "label": _(lbl), "state": state[k]} for k, lbl in STEPS if owner or k != "paise"]
+	steps = [{"key": k, "label": _(lbl), "state": state[k]} for k, lbl in STEPS if manager or k != "paise"]
 	nxt = next((s["key"] for s in steps if s["state"] != "done"), None)
 	card = {
 		"project": p.name, "project_name": p.project_name, "status": p.status,
 		"customer": sos[0].customer, "customer_name": sos[0].customer_name, "customer_ur": _cust_ur(sos[0].customer),
 		"date": str(sos[0].transaction_date),
 		"sales_orders": [s.name for s in sos], "steps": steps, "next": nxt, "warnings": warnings,
-		"can_deliver": p.status != "Completed" and any(flt(s.per_delivered) < 100 for s in sos),
+		"can_deliver": p.status != "Completed" and not delivered,
 		"can_close": p.status != "Completed" and delivered and not any(l["complete_wo"] for l in lines),
 		"unbilled": [s.name for s in sos if flt(s.per_billed) < 99.99],
 		"delivery_gate": "ok" if owner else _delivery_gate(p.name, money["due"]),
+		"manager": manager,
 	}
-	if owner:
+	if manager:
 		card["money"] = money
-		# the customer's loose money (an advance or extra payment not tied to any project / bill): can be joined here
-		card["credit"] = _customer_credit(sos[0].customer)["free"] if p.status != "Completed" else 0
 		card["draft_bills"] = frappe.get_all("Sales Invoice", filters={"project": p.name, "docstatus": 0, "is_return": 0},
 			fields=["name", "rounded_total", "grand_total"])
+	if owner:
+		# the customer's loose money (an advance or extra payment not tied to any project / bill): can be joined here
+		card["credit"] = _customer_credit(sos[0].customer)["free"] if p.status != "Completed" else 0
 	if detail:
 		card["lines"] = lines
 	return card
@@ -413,7 +507,7 @@ def projects_history(txt=None, show="all", start=0):
 	_check_role()
 	owner = _is_owner()
 	txt = (txt or "").strip().lower()
-	if show == "due" and not owner:
+	if show == "due" and not _is_manager():
 		show = "all"
 	filters = {}
 	if show in ("open", "delivery", "due"):
@@ -487,6 +581,30 @@ def answer_delivery(todo, allow):
 	return {"ok": True}
 
 
+def _fix_dn_warehouses(dn):
+	"""Waste-Veneer leaves from the Veneer Department; a plain stock item (a sheet) comes from wherever enough of it
+	is lying when the order's warehouse does not have it. Things made by a Work Order stay in Finished Goods."""
+	moved = False
+	wip = _wip_warehouses()
+	for d in dn.items:
+		if d.item_code == WASTE_ITEM:
+			if d.warehouse != WASTE_WAREHOUSE:
+				d.warehouse, moved = WASTE_WAREHOUSE, True
+			continue
+		if (not frappe.get_cached_value("Item", d.item_code, "is_stock_item") or frappe.get_cached_value("Item", d.item_code, "has_batch_no")
+				or frappe.get_cached_value("Item", d.item_code, "default_bom")):
+			continue
+		need = flt(d.qty) * (flt(d.conversion_factor) or 1)
+		if flt(frappe.db.get_value("Bin", {"item_code": d.item_code, "warehouse": d.warehouse}, "actual_qty")) >= need - 0.0005:
+			continue
+		bins = [b for b in frappe.get_all("Bin", filters={"item_code": d.item_code, "actual_qty": [">=", need - 0.0005]},
+			fields=["warehouse", "actual_qty"], order_by="actual_qty desc") if b.warehouse not in wip]
+		if bins:
+			d.warehouse, moved = bins[0].warehouse, True
+	if moved and dn.meta.has_field("set_warehouse"):
+		dn.set_warehouse = None
+
+
 @frappe.whitelist()
 def deliver_project(project, so_items):
 	"""Delivery Notes (one per Sales Order) for the chosen Sales Order lines of a project. Staff can deliver while
@@ -503,11 +621,35 @@ def deliver_project(project, so_items):
 	if gate != "ok" and gate != "approved":
 		frappe.throw(_("Is project ke paise baqi hain. Deliver karne ke liye owner ki ijazat chahiye."), title=_("Ijazat chahiye"))
 	made = []
-	for so in [s.name for s in _project_sos(project)]:
+	sos = [s.name for s in _project_sos(project)]
+	# veneer given to the customer: the bundles scanned onto the line wait on a draft Delivery Note - submit it
+	vdone = set()
+	for r in frappe.get_all("Sales Order Item", filters={"name": ["in", list(chosen)], "parent": ["in", sos or [""]]},
+			fields=["name", "item_code", "description"]):
+		if _veneer_kind(r.item_code) != "bundle":
+			continue
+		dn_name = _veneer_draft_dn(r.name)
+		if not dn_name:
+			frappe.throw(_("{0}: pehle 'Veneer do (scan)' se is line ke bundles chunein.").format(
+				(_lines_text(r.description) or [r.item_code])[0]), title=_("Veneer scan nahi hua"))
+		vdone.add(r.name)
+		if dn_name in made:
+			continue
+		dn = frappe.get_doc("Delivery Note", dn_name)
+		dn.posting_date = nowdate()
+		dn.set_posting_time = 1
+		dn.save()
+		dn.submit()
+		made.append(dn.name)
+	rest = chosen - vdone
+	for so in sos:
+		if not rest:
+			break
 		dn = make_delivery_note(so)
-		dn.set("items", [d for d in dn.items if d.so_detail in chosen])
+		dn.set("items", [d for d in dn.items if d.so_detail in rest])
 		if not dn.items:
 			continue
+		_fix_dn_warehouses(dn)
 		dn.insert()
 		dn.submit()
 		made.append(dn.name)
@@ -529,15 +671,20 @@ def deliver_project(project, so_items):
 
 @frappe.whitelist()
 def submit_project_bill(invoice):
-	"""Owner: submit a project's draft bill as it is (full amount)."""
+	"""Owner / manager: submit a project's draft bill as it is (full amount)."""
 	_check_role()
-	if not _is_owner():
+	if not _is_manager():
 		frappe.throw(_("Project ka bill sirf owner submit kar sakta hai."), frappe.PermissionError)
 	si = frappe.get_doc("Sales Invoice", invoice)
 	if si.docstatus != 0 or not si.project:
 		frappe.throw(_("Ye project ka draft bill nahi."))
 	si.set_posting_time = 1
+	si.flags.ignore_permissions = True
 	si.submit()
+	if not _is_owner():
+		_notify_owners(_("{0} ne project ka bill submit kiya: {1} ({2}), Rs {3}").format(
+			_user_label(frappe.session.user), si.name, si.customer_name,
+			frappe.utils.fmt_money(si.rounded_total or si.grand_total, precision=0)), "Sales Invoice", si.name)
 	return {"name": si.name, "total": flt(si.rounded_total or si.grand_total), "outstanding": flt(si.outstanding_amount)}
 
 
@@ -790,7 +937,7 @@ def _sale_to_quotation(si, picks):
 			"cost": flt(_batch_cost(b) * (flt(r.conversion_factor) or 1), 2) if (owner and b) else 0,
 		})
 	return {"doctype": "Quotation", "name": q.name, "quote": 1, "customer": q.party_name, "customer_name": q.customer_name,
-		"customer_ur": _cust_ur(q.party_name), "items": items}
+		"customer_ur": _cust_ur(q.party_name), "items": items, "can_delete": 1}
 
 
 @frappe.whitelist()
@@ -874,6 +1021,11 @@ def _save_project(so_item, lines, waste=None):
 	so_name = frappe.db.get_value("Sales Order Item", so_item, "parent") if so_item else None
 	if not so_name:
 		frappe.throw(_("Project ki line chunein."))
+	kind = _veneer_kind(frappe.db.get_value("Sales Order Item", so_item, "item_code"))
+	if kind == "bundle":
+		return _save_veneer_line(so_item, lines)
+	if kind == "waste":
+		frappe.throw(_("Ye line waste veneer ki hai: delivery par Veneer Department ke waste se niklegi, scan ki zaroorat nahi."))
 	so = frappe.get_doc("Sales Order", so_name)
 	if so.docstatus != 1 or so.status in ("Closed", "Completed"):
 		frappe.throw(_("Sales Order {0} open nahi hai.").format(so.name))
@@ -937,6 +1089,74 @@ def _save_project(so_item, lines, waste=None):
 	}
 
 
+def _save_veneer_line(so_item, lines):
+	"""Veneer the customer gets as it is (a project line whose item is a bundle veneer): the scanned pieces go on a
+	draft Delivery Note for that line - reserved from now on, out of stock when the line is delivered."""
+	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+
+	it = frappe.db.get_value("Sales Order Item", so_item,
+		["name", "parent", "item_code", "item_name", "qty", "delivered_qty", "conversion_factor", "rate", "uom", "stock_uom"], as_dict=True)
+	so = frappe.get_doc("Sales Order", it.parent)
+	if so.docstatus != 1 or so.status in ("Closed", "Completed", "On Hold"):
+		frappe.throw(_("Sales Order {0} open nahi hai.").format(so.name))
+	picks = _clean_lines(lines)
+	wrong = [p for p in picks if p.item_code != it.item_code]
+	if wrong:
+		frappe.throw(_("Is line ki lakdi {0} hai; bundle #{1} {2} ka hai.").format(
+			frappe.bold(_wood(it.item_name or it.item_code)), wrong[0].bundle_no or wrong[0].bundle_id, frappe.bold(_wood(wrong[0].item_name))))
+	if any(p.strips for p in picks):
+		frappe.throw(_("Customer ko jane wale veneer mein strips nahi likh sakte; poore pieces likhein."))
+	cf = flt(it.conversion_factor) or 1
+	need = flt((flt(it.qty) - flt(it.delivered_qty)) * cf, 3)
+	have = flt(sum(a.sqft for a in _veneer_attached(so_item)), 3)
+	add = flt(sum(p.sqft for p in picks), 3)
+	allow = flt(frappe.db.get_single_value("Stock Settings", "over_delivery_receipt_allowance"))
+	limit = flt(need * (1 + allow / 100), 3)
+	if have + add > limit + 0.001:
+		frappe.throw(_("Is line par {0} sqft dena hai (zyada se zyada {1}). Pehle {2} sqft lag chuka, ab {3} sqft likha.").format(
+			frappe.format(need), frappe.format(limit), frappe.format(have), frappe.format(add)), title=_("Veneer zyada hai"))
+	dn_name = _veneer_draft_dn(so_item)
+	if dn_name:
+		dn = frappe.get_doc("Delivery Note", dn_name)
+		base = next((d for d in dn.items if d.so_detail == so_item), None)
+	else:
+		dn = make_delivery_note(so.name)
+		base = next((d for d in dn.items if d.so_detail == so_item), None)
+		if not base:
+			frappe.throw(_("Is line mein deliver karne ko kuch nahi bacha."))
+		dn.set("items", [])
+	skip = {"name", "idx", "parent", "parentfield", "parenttype", "doctype", "docstatus", "creation", "modified", "owner",
+		"modified_by", "batch_no", "serial_no", "serial_and_batch_bundle", "custom_pieces", "qty", "stock_qty",
+		"conversion_factor", "uom", "warehouse", "description", "amount", "base_amount", "net_amount", "base_net_amount"}
+	tmpl = {k: v for k, v in base.as_dict().items() if k not in skip and not k.startswith("__")}
+	for p in picks:
+		desc = '<div class="ql-editor read-mode"><p>{0}</p><p>{1:g} x {2:g} x {3:g} = {4:g}</p></div>'.format(
+			frappe.utils.escape_html(_wood(p.item_name)), p.L, p.W, p.pieces, p.sqft)
+		row = next((d for d in dn.items if d.batch_no == p.bundle_id and d.so_detail == so_item), None)
+		if row:
+			row.qty = flt(flt(row.qty) + p.sqft, 3)
+			row.custom_pieces = flt(row.custom_pieces) + p.pieces
+			continue
+		dn.append("items", dict(tmpl, **{
+			"qty": p.sqft, "uom": it.stock_uom or p.stock_uom, "stock_uom": it.stock_uom or p.stock_uom, "conversion_factor": 1,
+			"rate": flt(flt(it.rate) / cf, 4), "warehouse": p.warehouse, "use_serial_batch_fields": 1, "batch_no": p.bundle_id,
+			"custom_pieces": p.pieces, "description": desc, "so_detail": so_item, "against_sales_order": so.name,
+		}))
+	if dn.meta.has_field("set_warehouse"):
+		dn.set_warehouse = None
+	dn.flags.ignore_permissions = True
+	dn.save()
+	return {
+		"doctype": "Delivery Note",
+		"name": dn.name,
+		"project": so.project,
+		"veneer": 1,
+		"lines": [(p.bundle_id, p.pieces, p.sqft) for p in picks],
+		"attached_sqft": flt(have + add, 3),
+		"need_sqft": need,
+	}
+
+
 # ---------------------------------------------------------------- new customer (sale)
 
 def _normalize_phone(phone):
@@ -981,6 +1201,215 @@ def create_customer(customer_name, phone):
 			doc.set(field, default)
 	doc.insert(set_name=ph)
 	return {"exists": False, "customer": {"name": doc.name, "customer_name": doc.customer_name, "mobile_no": ph}}
+
+
+# ---------------------------------------------------------------- new project from scan (Project + Sales Order + bill)
+
+SHEET_COMPANY = "ZRK"
+PROJECT_DAYS = 7
+
+
+@frappe.whitelist()
+def project_form():
+	"""What the 'Naya Project' form offers: the kinds of work (SQFT items made by a BOM), sheet sizes, bundle woods."""
+	_check_role()
+	work = frappe.get_all("Item", filters={"disabled": 0, "default_bom": ["is", "set"], "stock_uom": "SQFT"},
+		fields=["name", "item_name"], order_by="item_name asc")
+	sheets = []
+	for n in frappe.get_all("Item", filters={"disabled": 0, "name": ["like", "Sheet %mm"]}, pluck="name"):
+		m = re.fullmatch(r"Sheet (\d+(?:\.\d+)?)mm", n)
+		if m:
+			sheets.append(m.group(1))
+	sheets.sort(key=flt)
+	woods = frappe.get_all("Item", filters={"disabled": 0, "has_batch_no": 1, "item_name": ["not like", "%(Old)%"],
+		"name": ["not like", "ZZ%"]}, fields=["name", "item_name"], order_by="item_name asc")
+	return {"work": work, "sheets": sheets, "woods": woods, "waste": _waste_available(), "manager": _is_manager(),
+		"owner": _is_owner(), "sheet_company": SHEET_COMPANY}
+
+
+def _form_sizes(sizes, customer_sheet=False):
+	"""[{L, W, pcs, sL, sW}] -> sizes with SQFT (their notation 40-3 = 40 3/8 allowed). With the customer's own sheet,
+	sL x sW is the sheet that came; L x W is what is made and charged."""
+	if isinstance(sizes, str):
+		sizes = json.loads(sizes or "[]")
+	out = []
+	for z in sizes or []:
+		L, W, pcs = _parse_inch(z.get("L")), _parse_inch(z.get("W")), flt(z.get("pcs"))
+		if not (L > 0 and W > 0 and pcs > 0):
+			continue
+		row = frappe._dict(L=flt(L, 4), W=flt(W, 4), pcs=pcs, sqft=flt(L * W * pcs / 144, 3), sL=0, sW=0)
+		if customer_sheet:
+			sL, sW = _parse_inch(z.get("sL")), _parse_inch(z.get("sW"))
+			if sL > 0 and sW > 0:
+				if not ((L <= sL + 0.001 and W <= sW + 0.001) or (L <= sW + 0.001 and W <= sL + 0.001)):
+					frappe.throw(_("Design size {0:g} x {1:g} customer ki sheet {2:g} x {3:g} se bara hai.").format(L, W, sL, sW))
+				row.sL, row.sW = flt(sL, 4), flt(sW, 4)
+		out.append(row)
+	return out
+
+
+def _size_desc(wood, sizes):
+	"""Bill / order line: the wood first, then each size on its own line (the customer's sheet under its size)."""
+	parts = ["<p>{0}</p>".format(frappe.utils.escape_html(wood))]
+	for z in sizes:
+		parts.append("<p>{0:g} x {1:g} x {2:g} = {3:g}</p>".format(z.L, z.W, z.pcs, z.sqft))
+		if z.sL and (abs(z.sL - z.L) > 0.001 or abs(z.sW - z.W) > 0.001):
+			parts.append("<p>Customer sheet: {0:g} x {1:g}</p>".format(z.sL, z.sW))
+	return '<div class="ql-editor read-mode">{0}</div>'.format("".join(parts))
+
+
+def _sheet_item(mm):
+	"""Sheet items are named by thickness only ('Sheet 18mm'); the company goes in the line. Made if missing."""
+	mm = flt(mm, 2)
+	if mm <= 0:
+		frappe.throw(_("Sheet ki motai (mm) likhein."))
+	name = "Sheet {0:g}mm".format(mm)
+	if frappe.db.exists("Item", name):
+		return name
+	base = frappe.db.get_value("Item", "Sheet 16mm", ["item_group", "stock_uom"], as_dict=True) or frappe._dict(item_group="MDF Sheets", stock_uom="No's")
+	company = frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company")
+	it = frappe.get_doc({"doctype": "Item", "item_code": name, "item_name": name, "item_group": base.item_group,
+		"stock_uom": base.stock_uom, "is_stock_item": 1, "include_item_in_manufacturing": 1, "description": "MDF Sheet {0:g}mm".format(mm),
+		"item_defaults": [{"company": company, "default_warehouse": "Stores - UTPL"}] if frappe.db.exists("Warehouse", "Stores - UTPL") else []})
+	it.insert(ignore_permissions=True)
+	return name
+
+
+def _note_html(note):
+	"""The Note (terms) from plain lines: one bullet per line."""
+	lines = [re.sub(r"^[\s\-\u2022*]+", "", x).strip() for x in (note or "").splitlines()]
+	lines = [x for x in lines if x]
+	if not lines:
+		return ""
+	return "<ul>{0}</ul>".format("".join("<li>{0}</li>".format(frappe.utils.escape_html(x)) for x in lines))
+
+
+@frappe.whitelist()
+def create_project(data):
+	"""New project from scan: Project + Sales Order (submitted) + its bill. data = {customer, title, lines, discount, note}.
+	lines: {kind: work, item_code, wood, customer_sheet, sizes: [{L, W, pcs, sL, sW}], rate}
+	       {kind: sheet, mm, company, qty, rate}
+	       {kind: veneer, item_code | waste + wood, sizes: [{L, W, pcs}] or sqft, rate}
+	The owner's / a manager's bill is submitted at once (full amount, discount shown on it); anyone else's stays a draft."""
+	_check_role()
+	d = frappe._dict(json.loads(data) if isinstance(data, str) else (data or {}))
+	customer = d.customer
+	if not customer or not frappe.db.exists("Customer", customer):
+		frappe.throw(_("Customer chunein."))
+	company = frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company")
+	today = nowdate()
+	delivery = frappe.utils.add_days(today, PROJECT_DAYS)
+	items, waste_need = [], 0
+	for ln in d.lines or []:
+		ln = frappe._dict(ln)
+		rate = flt(ln.rate)
+		kind = ln.kind
+		if kind == "work":
+			item = ln.item_code
+			if not item or not frappe.db.get_value("Item", item, "default_bom"):
+				frappe.throw(_("Kaam ki qisam chunein (jaise Face Making + Pressing)."))
+			wood = (ln.wood or "").strip()
+			if not wood:
+				frappe.throw(_("Har kaam ki lakdi likhein (jaise Walnut Burl)."))
+			sizes = _form_sizes(ln.sizes, cint(ln.customer_sheet))
+			if not sizes:
+				frappe.throw(_("{0}: size likhein (L x W x pieces).").format(wood))
+			qty, desc, wh = flt(sum(z.sqft for z in sizes), 3), _size_desc(wood, sizes), FG_WAREHOUSE
+		elif kind == "sheet":
+			item = _sheet_item(ln.mm)
+			wood = "{0} {1:g}mm MDF Sheet".format((ln.company or SHEET_COMPANY).strip(), flt(ln.mm, 2))
+			qty, desc, wh = flt(ln.qty, 3), '<div class="ql-editor read-mode"><p>{0}</p></div>'.format(frappe.utils.escape_html(wood)), FG_WAREHOUSE
+		elif kind == "veneer":
+			sizes = _form_sizes(ln.sizes)
+			if cint(ln.waste):
+				item, wood, wh = WASTE_ITEM, (ln.wood or "").strip(), WASTE_WAREHOUSE
+				if not wood:
+					frappe.throw(_("Waste wale veneer ki lakdi likhein (bill par yehi aayega)."))
+			else:
+				item = ln.item_code
+				if not item or not frappe.get_cached_value("Item", item, "has_batch_no"):
+					frappe.throw(_("Veneer ki lakdi chunein."))
+				wood, wh = _wood(frappe.get_cached_value("Item", item, "item_name") or item), VENEER_WAREHOUSE
+			qty = flt(sum(z.sqft for z in sizes), 3) if sizes else flt(ln.sqft, 3)
+			desc = _size_desc(wood, sizes) if sizes else '<div class="ql-editor read-mode"><p>{0}</p></div>'.format(frappe.utils.escape_html(wood))
+			if item == WASTE_ITEM:
+				waste_need += qty
+		else:
+			continue
+		if qty <= 0:
+			frappe.throw(_("{0}: qty / size likhein.").format(wood))
+		if rate <= 0:
+			frappe.throw(_("{0}: rate likhein.").format(wood))
+		row = {"item_code": item, "qty": qty, "uom": frappe.get_cached_value("Item", item, "stock_uom"), "conversion_factor": 1,
+			"rate": rate, "price_list_rate": rate, "discount_percentage": 0, "description": desc, "warehouse": wh,
+			"delivery_date": delivery}
+		if item == WASTE_ITEM:
+			row["item_name"] = wood  # the bill shows the wood only, never that it is waste
+		if frappe.db.exists("Cost Center", VENEER_CC):
+			row["cost_center"] = VENEER_CC
+		items.append(row)
+	if not items:
+		frappe.throw(_("Kam az kam ek kaam / sheet / veneer likhein."))
+	if waste_need and waste_need > _waste_available() + 0.01:
+		frappe.throw(_("Waste stock mein sirf {0} sqft hai (jo kisi aur kaam ke liye nahi rakha). {1} sqft likha.").format(
+			frappe.format(_waste_available()), frappe.format(waste_need)))
+	total = flt(sum(flt(r["qty"]) * flt(r["rate"]) for r in items), 2)
+	discount = flt(d.discount, 2)
+	if discount < 0 or discount >= total:
+		frappe.throw(_("Discount 0 se zyada aur total ({0}) se kam hona chahiye.").format(frappe.format(total)))
+	terms = _note_html(d.note)
+	if not terms:
+		frappe.throw(_("Note likhna zaroori hai."))
+	title = (d.title or "").strip()
+	cname = frappe.db.get_value("Customer", customer, "customer_name") or customer
+	pname = "{0}{1} ({2})".format(cname, (" - " + title) if title else "", frappe.utils.formatdate(today, "dd/MM/yyyy"))
+
+	proj = frappe.get_doc({"doctype": "Project", "project_name": pname[:140], "customer": customer, "company": company,
+		"status": "Open", "expected_start_date": today})
+	proj.flags.ignore_permissions = True
+	proj.insert()
+
+	so = frappe.new_doc("Sales Order")
+	so.update({"customer": customer, "company": company, "transaction_date": today, "delivery_date": delivery,
+		"project": proj.name, "order_type": "Sales", "ignore_pricing_rule": 1, "terms": terms})
+	if so.meta.has_field("cost_center") and frappe.db.exists("Cost Center", VENEER_CC):
+		so.cost_center = VENEER_CC
+	for r in items:
+		so.append("items", r)
+	if discount:
+		so.apply_discount_on = "Grand Total"
+		so.discount_amount = discount
+	so.flags.ignore_permissions = True
+	so.insert()
+	so.submit()
+
+	from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
+
+	si = make_sales_invoice(so.name)
+	si.posting_date = today
+	si.set_posting_time = 1
+	si.due_date = today
+	si.set("payment_schedule", [])
+	si.update_stock = 0
+	si.project = proj.name
+	si.terms = terms
+	si.apply_discount_on = "Grand Total"
+	si.discount_amount = discount
+	if si.meta.has_field("cost_center") and frappe.db.exists("Cost Center", VENEER_CC):
+		si.cost_center = VENEER_CC
+	si.flags.ignore_permissions = True
+	si.insert()
+	submitted = 0
+	if _is_manager():
+		si.submit()
+		submitted = 1
+	amount = flt(si.rounded_total or si.grand_total)
+	if not _is_owner():
+		_notify_owners(_("{0} ne naya project banaya: {1} ({2}), Rs {3}{4}").format(
+			_user_label(frappe.session.user), proj.name, cname, frappe.utils.fmt_money(amount, precision=0),
+			"" if submitted else " - " + _("bill draft hai, aap submit karein")), "Project", proj.name)
+	return {"project": proj.name, "project_name": proj.project_name, "sales_order": so.name, "invoice": si.name,
+		"submitted": submitted, "total": amount, "discount": discount, "customer": customer, "customer_name": cname}
 
 
 # ---------------------------------------------------------------- finish a job, return waste, deliver
@@ -1166,6 +1595,9 @@ def deliver(sales_order, so_items=None):
 		dn.set("items", [d for d in dn.items if d.so_detail in set(chosen)])
 	if not dn.items:
 		frappe.throw(_("Deliver karne ke liye koi line nahi bachi."))
+	if any(_veneer_kind(d.item_code) == "bundle" for d in dn.items):
+		frappe.throw(_("Veneer wali line Projects se 'Veneer do (scan)' kar ke deliver karein."))
+	_fix_dn_warehouses(dn)
 	dn.insert()
 	dn.submit()
 	return {"doctype": "Delivery Note", "name": dn.name}
@@ -1179,13 +1611,13 @@ def complete_project(project):
 	sos = frappe.get_all("Sales Order", filters={"project": project, "docstatus": 1, "status": ["!=", "Closed"]},
 		fields=["name", "per_delivered", "per_billed"])
 	problems = []
-	left = [s.name for s in sos if flt(s.per_delivered) < 99.99]
+	left = [s.name for s in sos if not _so_delivered(s)]
 	if left:
 		problems.append(_("Abhi deliver nahi hua: {0}").format(", ".join(left)))
 	unbilled = [s.name for s in sos if flt(s.per_billed) < 99.99]
 	if unbilled:
 		problems.append(_("Is ka bill (Sales Invoice) poora submit nahi hua: {0}").format(", ".join(unbilled))
-			+ ("" if _is_owner() else " " + _("(owner submit karenge)")))
+			+ ("" if _is_manager() else " " + _("(owner submit karenge)")))
 	open_wo = frappe.get_all("Work Order", filters={"project": project, "docstatus": ["<", 2],
 		"status": ["not in", ["Completed", "Stopped", "Closed"]]}, pluck="name")
 	if open_wo:
@@ -1193,7 +1625,7 @@ def complete_project(project):
 	due = _project_due(project)
 	if due > 0.99:
 		problems.append(_("Customer par is project ke abhi {0} baqi hain.").format(frappe.format(due, {"fieldtype": "Currency"}))
-			if _is_owner() else _("Is project ke paise abhi nahi aaye. Owner se baat karein."))
+			if _is_manager() else _("Is project ke paise abhi nahi aaye. Owner se baat karein."))
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Project abhi Complete nahi ho sakta"))
 	doc = frappe.get_doc("Project", project)
@@ -1322,6 +1754,7 @@ def sale_history(txt=None):
 			"returns": returns,
 			"full_return": bool(returns) and sum(x["amount"] for x in returns) >= flt(si.rounded_total or si.grand_total) - 0.99,
 			"project_sale": project_sale,
+			"can_delete": si.docstatus == 0 and not project_sale and (owner or si.owner == frappe.session.user),
 			"sold_by": _user_label(si.owner),
 			"payments": _payments(si.name) if si.docstatus == 1 else [],
 			"items": items,
@@ -1738,6 +2171,28 @@ def _batch_cost(batch):
 			and sbb.voucher_type in ('Purchase Receipt', 'Purchase Invoice', 'Stock Reconciliation', 'Stock Entry')""",
 		(batch,))
 	return flt(r[0][0], 4) if r and r[0][0] else 0
+
+
+@frappe.whitelist()
+def delete_draft(doctype, name):
+	"""Throw away a draft veneer sale (Sales Invoice) or quotation made by mistake: its pieces are free again.
+	Only the person who made it, or the owner. Project bills and returns are not deleted from here."""
+	_check_role()
+	if doctype not in ("Sales Invoice", "Quotation"):
+		frappe.throw(_("Ye cheez yahan se khatam nahi hoti."))
+	doc = frappe.get_doc(doctype, name)
+	if doc.docstatus != 0:
+		frappe.throw(_("Sirf Draft khatam ho sakta hai. {0} submit ho chuka hai.").format(name))
+	if doctype == "Sales Invoice" and (doc.is_return or _is_project_sale(doc)):
+		frappe.throw(_("Ye project ya return ka bill hai, yahan se khatam nahi hota."))
+	if not _is_owner() and doc.owner != frappe.session.user:
+		frappe.throw(_("Ye draft {0} ne banaya tha. Sirf woh ya owner isay khatam kar sakta hai.").format(_user_label(doc.owner)),
+			frappe.PermissionError)
+	party = doc.get("customer_name") or doc.get("party_name") or ""
+	frappe.delete_doc(doctype, name, ignore_permissions=True)
+	if not _is_owner():
+		_notify_owners(_("{0} ne draft khatam kiya: {1} ({2})").format(_user_label(frappe.session.user), name, party), None, None)
+	return {"ok": True, "name": name}
 
 
 @frappe.whitelist()
@@ -2274,7 +2729,8 @@ def pending_payments():
 			from `tabSales Invoice` s join `tabSales Invoice Item` i on i.parent = s.name
 			where s.docstatus = 0 and s.is_return = 0 and s.update_stock = 1 and ifnull(i.batch_no, '') != ''
 				and date(s.creation) <= %s group by s.name order by s.creation""", (cutoff,), as_dict=True):
-			old.append({"doctype": "Sales Invoice", "name": d.name, "party": d.party, "date": str(d.d), "pieces": flt(d.pcs, 1), "sqft": flt(d.sqft, 2)})
+			old.append({"doctype": "Sales Invoice", "name": d.name, "party": d.party, "date": str(d.d), "pieces": flt(d.pcs, 1), "sqft": flt(d.sqft, 2),
+				"can_delete": not _is_project_sale(frappe.get_doc("Sales Invoice", d.name))})
 		for d in frappe.db.sql("""select w.name, w.project as party, date(w.creation) as d, sum(b.sqft) as sqft, sum(b.pieces) as pcs
 			from `tabWork Order` w join `tabWork Order Bundle` b on b.parent = w.name and b.parenttype = 'Work Order'
 			where (w.docstatus = 0 or (w.docstatus = 1 and w.status = 'Not Started')) and date(w.creation) <= %s
