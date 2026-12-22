@@ -456,6 +456,11 @@ def _project_card(p, owner, detail=True):
 		card["money"] = money
 		card["draft_bills"] = frappe.get_all("Sales Invoice", filters={"project": p.name, "docstatus": 0, "is_return": 0},
 			fields=["name", "rounded_total", "grand_total"])
+		# the project's bills, to send / print from the card
+		card["bills"] = [{"name": b.name, "docstatus": b.docstatus, "total": flt(b.rounded_total or b.grand_total),
+			"outstanding": flt(b.outstanding_amount)} for b in frappe.get_all("Sales Invoice",
+			filters={"project": p.name, "docstatus": ["<", 2], "is_return": 0},
+			fields=["name", "docstatus", "rounded_total", "grand_total", "outstanding_amount"], order_by="posting_date asc, creation asc")]
 	if owner:
 		# the customer's loose money (an advance or extra payment not tied to any project / bill): can be joined here
 		card["credit"] = _customer_credit(sos[0].customer)["free"] if p.status != "Completed" else 0
@@ -2429,6 +2434,14 @@ def _wa_number(customer):
 		except Exception:
 			continue
 	return None
+
+
+@frappe.whitelist()
+def app_version():
+	"""The deployed app version: the scan page compares it with its own to ask for a reload after a deploy."""
+	from adms_bridge import __version__
+
+	return __version__
 
 
 @frappe.whitelist()

@@ -9,6 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
+const VS_VERSION = "0.32.1"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -18,6 +19,19 @@ class VeneerScan {
 		this.reset();
 		this.inject_style();
 		this.render();
+		this.check_version();
+	}
+
+	check_version() {
+		// after a deploy the browser can keep showing the old page: tell the user to reload it
+		frappe.call({ method: VS_API + "app_version", args: {} }).then((r) => {
+			const v = r.message;
+			if (!v || v === VS_VERSION) return;
+			$(`<div class="vs-card" style="border-left:4px solid var(--orange-500);margin-bottom:8px">
+				🔄 ${__("Scan ka naya version ({0}) aa gaya hai. Naye buttons ke liye page reload karein.", [this.esc(v)])}
+				<button class="btn btn-sm btn-warning" style="margin-left:6px">${__("Reload")}</button></div>`)
+				.prependTo(this.page.main).find("button").on("click", () => window.location.reload());
+		});
 	}
 
 	reset() {
@@ -186,6 +200,12 @@ class VeneerScan {
 				: "";
 			const cbtn = p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>` : "";
 			const ebtn = p.can_edit ? `<button class="btn btn-default btn-sm vs-pedit" data-p="${i}">✏️ ${__("Edit")}</button>` : "";
+			// the project's bills: send / print from here (owner and manager)
+			const shbtn = (p.bills || []).map((b) => `<div class="vs-pbill"><span>📄 <b>${this.esc(b.name.replace(/^ACC-SINV-\d{4}-0*/, "SI-"))}</b>
+				${format_currency(b.total)}${b.docstatus === 0 ? ` (${__("Draft")})` : flt(b.outstanding) > 0.99 ? ` &middot; ${__("baqi")} ${format_currency(b.outstanding)}` : " ✓"}</span>
+				<span class="vs-btns"><button class="btn btn-success btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="wa">WhatsApp</button>
+				<button class="btn btn-default btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="pdf">PDF</button>
+				<button class="btn btn-default btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="print">🖨</button></span></div>`).join("");
 			const pool = (p.lines || []).filter((l) => l.can_scan);
 			const allbtn = p.status !== "Completed" && pool.length >= 2
 				? `<div class="vs-line vs-pool"><div class="vs-muted"><small>${__("Poore project ka veneer ek dafa: kaam mukammal hone par har kaam mein SQFT ke hisaab se bant jayega.")}</small></div>
@@ -204,6 +224,7 @@ class VeneerScan {
 				<div class="vs-pc-body">
 					${this.steps_html(p)}
 					${this.money_html(p)}
+					${shbtn}
 					${credit_html}
 					${(p.warnings || []).map((w) => `<div class="vs-warn-txt">⚠ ${this.esc(w)}</div>`).join("")}
 					${nl ? `<div class="vs-pc-lbl">${__("Kaam")} (${nl})</div>` : ""}
@@ -271,6 +292,7 @@ class VeneerScan {
 				}));
 		});
 		$list.find(".vs-pedit").on("click", (e) => this.edit_project(rows[cint($(e.currentTarget).attr("data-p"))].project));
+		$list.find(".vs-pbsh").on("click", (e) => this.share($(e.currentTarget).attr("data-n"), $(e.currentTarget).attr("data-h")));
 		$list.find(".vs-vgive").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
 			const l = p.lines[cint($(e.currentTarget).attr("data-l"))];
@@ -1711,20 +1733,41 @@ class VeneerScan {
 	}
 
 	np_note() {
-		// the Note for the order and the bill (customer-facing: the wood only, never where the veneer came from)
+		// the Note (terms) for the order and the bill, in the house style; customer-facing: the wood only, never
+		// where the veneer came from, and no total (the bill shows the rounded total itself)
 		const out = [];
+		const n = (v) => this.num(this.parse_inch(v));
+		const sizes = (l) => (l.sizes || []).filter((z) => this.np_zsqft(z) > 0);
 		this.np.lines.forEach((l) => {
 			const q = this.np_qty(l);
 			if (!q) return;
-			if (l.kind === "work") out.push(`${this.np_wood(l) || "-"}: ${l.item_code} - ${this.num(q)} sqft @ Rs ${this.np_money(l.rate)} per sqft.`);
-			else if (l.kind === "sheet") out.push(`${this.num(q)} x ${this.np_wood(l)} @ Rs ${this.np_money(l.rate)} each.`);
-			else if (l.kind === "other") out.push(`${this.np_wood(l)} - ${this.num(q)} @ Rs ${this.np_money(l.rate)}.`);
-			else out.push(`${this.np_wood(l) || "-"} veneer - ${this.num(q)} sqft @ Rs ${this.np_money(l.rate)} per sqft.`);
+			const rate = this.np_money(l.rate);
+			if (l.kind === "work") {
+				const zs = sizes(l);
+				const pcs = zs.reduce((a, z) => a + flt(z.pcs), 0);
+				const sz = zs.map((z) => `${n(z.L)} x ${n(z.W)}${flt(z.pcs) !== 1 ? ` x ${this.num(z.pcs)}` : ""}`).join(", ");
+				let t = `${(l.item_code || "").toLowerCase()} in ${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""} (${pcs ? `${this.num(pcs)} ${pcs === 1 ? "piece" : "pieces"} = ` : ""}${this.num(q)} sqft) @ Rs ${rate} per sqft.`;
+				if (cint(l.customer_sheet)) {
+					const sh = zs.filter((z) => this.parse_inch(z.sL) && this.parse_inch(z.sW)).map((z) => `${n(z.sL)} x ${n(z.sW)}`).join(", ");
+					t += ` Sheet provided by the customer${sh ? ` (${sh})` : ""}; charged on the design size only.`;
+				}
+				out.push(t.charAt(0).toUpperCase() + t.slice(1));
+			} else if (l.kind === "sheet") {
+				out.push(`${this.num(q)} ${this.np_wood(l)}${q === 1 ? "" : "s"} @ Rs ${rate} each.`);
+			} else if (l.kind === "other") {
+				out.push(`${this.np_wood(l)} - ${this.num(q)} @ Rs ${rate}.`);
+			} else {
+				const sz = sizes(l).map((z) => `${n(z.L)} x ${n(z.W)} x ${this.num(z.pcs)}`).join(", ");
+				out.push(`${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""} (${this.num(q)} sqft) @ Rs ${rate} per sqft.`);
+			}
 		});
-		if (this.np.lines.some((l) => l.kind === "work" && cint(l.customer_sheet))) out.push("Customer's own sheet: charged by the design size only.");
 		const disc = flt(this.np.discount);
 		if (disc > 0) out.push(`Discount: Rs ${this.np_money(disc)}.`);
-		if (out.length) out.push(`Total: Rs ${this.np_money(this.np_total() - disc)}.`);
+		if (out.length) {
+			out[0] = `Note: ${out[0]}`;
+			out.push("Goods must be inspected at the factory before taking delivery.");
+			out.push("We are not responsible for any damage after goods leave our premises.");
+		}
 		return out.join("\n");
 	}
 
@@ -2247,6 +2290,7 @@ class VeneerScan {
 			.vs-tone-done { --vs-tone: #16a34a; --vs-tint: rgba(22,163,74,.10); }
 			.vs-tone-done .vs-pc-body { opacity: .85; }
 			.vs-newproj { width: 100%; margin-bottom: 8px; font-weight: 700; }
+			.vs-pbill { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px 0; border-top: 1px dashed var(--border-color); }
 			.vs-npl { border-left: 4px solid #1f5fbf; }
 			.vs-nphead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
 			.vs-npchk { display: flex; align-items: center; gap: 6px; margin: 8px 0 4px; font-weight: 600; }
