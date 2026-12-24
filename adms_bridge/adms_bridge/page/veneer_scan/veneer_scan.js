@@ -198,14 +198,16 @@ class VeneerScan {
 				? (bills.length ? bills.map((b) => `<button class="btn btn-info btn-sm vs-billsub" data-p="${i}" data-b="${this.esc(b.name)}" data-t="${flt(b.rounded_total || b.grand_total)}">${__("Bill submit")} ${format_currency(b.rounded_total || b.grand_total)}</button>`).join(" ")
 					: `<span class="vs-warn-txt">${__("Bill nahi bana")}: ${p.unbilled.map((n) => `<a href="/app/sales-order/${encodeURIComponent(n)}">${this.esc(n)}</a>`).join(", ")}</span>`)
 				: "";
-			const cbtn = p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>` : "";
+			const cbtn = p.can_close ? `<button class="btn btn-dark btn-sm vs-close" data-p="${i}">${__("Project Complete")}</button>`
+				: owner && p.status !== "Completed" ? `<button class="btn btn-default btn-sm vs-fclose" data-p="${i}">⛔ ${__("Project khatam (owner)")}</button>` : "";
 			const ebtn = p.can_edit ? `<button class="btn btn-default btn-sm vs-pedit" data-p="${i}">✏️ ${__("Edit")}</button>` : "";
 			// the project's bills: send / print from here (owner and manager)
 			const shbtn = (p.bills || []).map((b) => `<div class="vs-pbill"><span>📄 <b>${this.esc(b.name.replace(/^ACC-SINV-\d{4}-0*/, "SI-"))}</b>
 				${format_currency(b.total)}${b.docstatus === 0 ? ` (${__("Draft")})` : flt(b.outstanding) > 0.99 ? ` &middot; ${__("baqi")} ${format_currency(b.outstanding)}` : " ✓"}</span>
 				<span class="vs-btns"><button class="btn btn-success btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="wa">WhatsApp</button>
 				<button class="btn btn-default btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="pdf">PDF</button>
-				<button class="btn btn-default btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="print">🖨</button></span></div>`).join("");
+				<button class="btn btn-default btn-xs vs-pbsh" data-n="${this.esc(b.name)}" data-h="print">🖨</button>
+				${owner ? `<button class="btn btn-danger btn-xs vs-pbdel" data-n="${this.esc(b.name)}" data-d="${b.docstatus}" data-t="${flt(b.total)}" data-o="${flt(b.outstanding)}" title="${__(b.docstatus === 0 ? "Delete" : "Cancel")}">🗑</button>` : ""}</span></div>`).join("");
 			const pool = (p.lines || []).filter((l) => l.can_scan);
 			const allbtn = p.status !== "Completed" && pool.length >= 2
 				? `<div class="vs-line vs-pool"><div class="vs-muted"><small>${__("Poore project ka veneer ek dafa: kaam mukammal hone par har kaam mein SQFT ke hisaab se bant jayega.")}</small></div>
@@ -243,6 +245,21 @@ class VeneerScan {
 			this.render();
 		});
 		$list.find(".vs-close").on("click", (e) => this.close_project(rows[cint($(e.currentTarget).attr("data-p"))]));
+		$list.find(".vs-fclose").on("click", (e) => this.force_close(rows[cint($(e.currentTarget).attr("data-p"))], reload));
+		$list.find(".vs-pbdel").on("click", (e) => {
+			const el = $(e.currentTarget), name = el.attr("data-n"), draft = cint(el.attr("data-d")) === 0;
+			const tot = flt(el.attr("data-t")), paid = tot - flt(el.attr("data-o"));
+			const msg = draft ? __("Draft bill {0} ({1}) delete ho jayega.", [name, format_currency(tot)])
+				: __("Bill {0} ({1}) cancel ho jayega.", [name, format_currency(tot)])
+					+ (paid > 0.99 ? "<br>" + __("Is par aayi payment {0} bill se hat kar customer ke khule paise ban jayegi.", [format_currency(paid)]) : "")
+					+ "<br>" + __("Bill mein diya gaya maal (agar tha) wapis stock mein aa jayega.");
+			frappe.confirm(`<b>${msg}</b><br>${__("Pakka?")}`, () =>
+				frappe.call({ method: VS_API + "cancel_project_bill", args: { invoice: name }, freeze: true }).then((r) => {
+					if (!r.message) return;
+					frappe.show_alert({ message: r.message.done === "deleted" ? __("Bill {0} delete ho gaya", [name]) : __("Bill {0} cancel ho gaya", [name]), indicator: "orange" }, 6);
+					if (reload) reload(); else this.render();
+				}));
+		});
 		$list.find(".vs-ppay").on("click", (e) => this.project_pay(rows[cint($(e.currentTarget).attr("data-p"))]));
 		$list.find(".vs-plink").on("click", (e) => {
 			const p = rows[cint($(e.currentTarget).attr("data-p"))];
@@ -896,12 +913,30 @@ class VeneerScan {
 		});
 	}
 
+	// owner: finish the project anyway, after seeing what is still pending
+	force_close(p, reload) {
+		frappe.call({ method: VS_API + "project_left", args: { project: p.project } }).then((r) => {
+			const left = (r.message && r.message.problems) || [];
+			const html = (left.length ? `<b>${__("Abhi ye baqi hai")}:</b><br>${left.join("<br>")}<br><br>` : "")
+				+ `${__("Project")} <b>${this.esc(p.project)}</b> (${this.esc(p.customer_name)}) ${__("phir bhi khatam (Complete) ho jayega")}.`
+				+ (left.length ? `<br><small>${__("Baqi paise customer ke khate mein rahenge; Sales Order aur Work Order jaise hain waise rahenge.")}</small>` : "");
+			frappe.confirm(html, () =>
+				frappe.call({ method: VS_API + "force_complete_project", args: { project: p.project }, freeze: true }).then((x) => {
+					if (!x.message) return;
+					frappe.show_alert({ message: __("Project {0} khatam ho gaya", [p.project]), indicator: "green" }, 5);
+					if (reload) reload();
+					else { this.reset(); this.mode = "project"; this.view = "pick"; this.render(); }
+				}));
+		});
+	}
+
 	close_project(p) {
 		const stop = [];
 		const due = p.money ? flt(p.money.due) : 0;
 		if (p.money && due > 0.99) stop.push(__("Customer par is project ke abhi {0} baqi hain.", [format_currency(due)]));
 		if ((p.unbilled || []).length) stop.push(__("Bill (Sales Invoice) poora submit nahi hua: {0}", [p.unbilled.join(", ")]) + (this.is_manager() ? "" : " " + __("(owner submit karenge)")));
 		if (stop.length) {
+			if (frappe.user.has_role("System Manager")) { this.force_close(p); return; }
 			frappe.msgprint({ title: __("Project abhi Complete nahi ho sakta"), indicator: "red", message: stop.join("<br>") });
 			return;
 		}

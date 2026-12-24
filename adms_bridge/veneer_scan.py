@@ -2021,11 +2021,8 @@ def deliver(sales_order, so_items=None):
 	return {"doctype": "Delivery Note", "name": dn.name}
 
 
-@frappe.whitelist()
-def complete_project(project):
-	"""Mark the project Completed. Allowed only when everything on its Sales Orders is delivered and billed,
-	no job (Work Order) is left open and the customer owes nothing on the project's invoices."""
-	_check_role()
+def _project_problems(project):
+	"""What still stands between a project and Completed: delivery, bill, open jobs, money due."""
 	sos = frappe.get_all("Sales Order", filters={"project": project, "docstatus": 1, "status": ["!=", "Closed"]},
 		fields=["name", "per_delivered", "per_billed"])
 	problems = []
@@ -2044,12 +2041,65 @@ def complete_project(project):
 	if due > 0.99:
 		problems.append(_("Customer par is project ke abhi {0} baqi hain.").format(frappe.format(due, {"fieldtype": "Currency"}))
 			if _is_manager() else _("Is project ke paise abhi nahi aaye. Owner se baat karein."))
+	return problems
+
+
+@frappe.whitelist()
+def complete_project(project):
+	"""Mark the project Completed. Allowed only when everything on its Sales Orders is delivered and billed,
+	no job (Work Order) is left open and the customer owes nothing on the project's invoices."""
+	_check_role()
+	problems = _project_problems(project)
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Project abhi Complete nahi ho sakta"))
 	doc = frappe.get_doc("Project", project)
 	doc.status = "Completed"
 	doc.save()
 	return {"doctype": "Project", "name": doc.name, "status": doc.status}
+
+
+@frappe.whitelist()
+def project_left(project):
+	"""Owner: what is still pending on a project, shown before finishing it anyway."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Ye sirf owner dekh sakta hai."), frappe.PermissionError)
+	return {"problems": _project_problems(project), "status": frappe.db.get_value("Project", project, "status")}
+
+
+@frappe.whitelist()
+def force_complete_project(project):
+	"""Owner: finish a project even though delivery / bill / money is still pending. Nothing else is changed:
+	money still due stays on the customer's account; open jobs and Sales Orders stay as they are."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Project zabardasti sirf owner khatam kar sakta hai."), frappe.PermissionError)
+	problems = _project_problems(project)
+	doc = frappe.get_doc("Project", project)
+	if doc.status != "Completed":
+		doc.status = "Completed"
+		doc.flags.ignore_permissions = True
+		doc.save()
+		doc.add_comment("Info", _("Owner ne project khatam kiya (zabardasti).") + (" " + _("Us waqt baqi tha:") + "<br>" + "<br>".join(problems) if problems else ""))
+	return {"doctype": "Project", "name": doc.name, "status": doc.status, "problems": problems}
+
+
+@frappe.whitelist()
+def cancel_project_bill(invoice):
+	"""Owner: take away a wrong bill. A draft is deleted; a submitted bill is cancelled (ERPNext keeps the record, and
+	any payment on it is unlinked and stays as the customer's money). Stock taken by the bill comes back."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Bill sirf owner cancel / delete kar sakta hai."), frappe.PermissionError)
+	si = frappe.get_doc("Sales Invoice", invoice)
+	if si.docstatus == 0:
+		frappe.delete_doc("Sales Invoice", si.name, ignore_permissions=True)
+		return {"name": invoice, "done": "deleted"}
+	if si.docstatus != 1:
+		frappe.throw(_("Ye bill pehle hi cancel hai."))
+	si.flags.ignore_permissions = True
+	si.cancel()
+	return {"name": si.name, "done": "cancelled"}
 
 
 # ---------------------------------------------------------------- sale history, bundle history, returns, sharing
