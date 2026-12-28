@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.32.3"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.32.4"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -379,6 +379,7 @@ class VeneerScan {
 		const b = this.pay_back;
 		this.pay_back = null;
 		this.pay_state = null;
+		if (b && b.npdone) { this.view = "npdone"; this.render(); return; }
 		if (b && b.project) { this.open_project(b.project); return; }
 		this.view = "history";
 		this.render();
@@ -1234,7 +1235,7 @@ class VeneerScan {
 				? (!online ? __("Cash seedha Cash account mein darj hoga.") : __("Paise company ke bank account mein, slip ki date par darj honge."))
 				: (!online ? __("Ye cash owner ko dena hai. Owner ke tick karne par payment darj hogi.") : __("Owner bank mein check karke confirm karenge, tab payment darj hogi."))}</div>
 			<div class="vs-total vs-pcalc"></div>
-			<button class="btn vs-big vs-blue vs-pgo">${__("Confirm: Payment")}</button>`);
+			<button class="btn vs-big vs-blue vs-pgo">${adv ? __("Confirm: Advance") : __("Confirm: Payment")}</button>`);
 		if (!adv) this.load_credit(h, due);
 		const $amt = this.$root.find(".vs-pamt"), $dis = this.$root.find(".vs-pdis");
 		// money over the bill: Round off (income, the bill closes and the ledger shows no difference)
@@ -1321,6 +1322,8 @@ class VeneerScan {
 					? { title: __("Payment owner ko bhej di"), indicator: "orange", message: __("Owner ke confirm karne par darj hogi.") }
 					: { title: __("Payment darj ho gayi"), indicator: "green",
 						message: `${this.esc(r.message.name)}<br>${adv ? __("Project par ab baqi") : __("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
+				if (this.pay_back && this.pay_back.npdone && this.np_result)
+					this.np_result.advance = { name: r.message.name, amount, status: r.message.status, mode: this.pay_mode };
 				this.pay_mode = null;
 				this.pay_done();
 			});
@@ -2024,12 +2027,11 @@ class VeneerScan {
 		if (!(note || "").trim()) bad.push(__("Note likhna zaroori hai."));
 		if (bad.length) { frappe.msgprint({ title: __("Ye theek karein"), indicator: "red", message: [...new Set(bad)].join("<br>") }); return; }
 		const summary = np.lines.map((l) => `${this.esc(this.np_wood(l))} &middot; ${this.num(this.np_qty(l))} ${l.kind === "sheet" ? __("sheet") : "sqft"} @ ${format_currency(l.rate)} = <b>${format_currency(this.np_amount(l))}</b>`).join("<br>");
-		frappe.confirm(`<b>${this.esc(np.customer.customer_name)}</b>${np.title ? ` &middot; ${this.esc(np.title)}` : ""}<br>${summary}
-			${disc ? `<br>${__("Discount")}: - ${format_currency(disc)}` : ""}<br><b>${__("Bill")}: ${format_currency(tot - disc)}</b>
-			<br><br>${np.edit ? ((np.bills || []).some((b) => b.docstatus === 1) ? __("Purana bill cancel ho kar naya banega. Pakka?") : __("Order aur draft bill badal jayenge. Pakka?"))
-				: this.is_manager() ? __("Project, Sales Order aur Bill (submit) banenge. Pakka?") : __("Project, Sales Order aur Draft Bill banenge. Pakka?")}`, () => {
-			const data = { customer: np.customer.name, title: np.title, discount: disc, note,
-				lines: np.lines.map((l) => Object.assign({}, l, { sizes: (l.sizes || []).filter((z) => this.np_zsqft(z) > 0) })) };
+		const head = `<b>${this.esc(np.customer.customer_name)}</b>${np.title ? ` &middot; ${this.esc(np.title)}` : ""}<br>${summary}
+			${disc ? `<br>${__("Discount")}: - ${format_currency(disc)}` : ""}<br><b>${__("Bill")}: ${format_currency(tot - disc)}</b>`;
+		const data = { customer: np.customer.name, title: np.title, discount: disc, note,
+			lines: np.lines.map((l) => Object.assign({}, l, { sizes: (l.sizes || []).filter((z) => this.np_zsqft(z) > 0) })) };
+		const save = (with_advance) => {
 			const call = np.edit
 				? { method: VS_API + "update_project", args: { project: np.edit, data: JSON.stringify(data) }, freeze: true, freeze_message: __("Project badal raha hai...") }
 				: { method: VS_API + "create_project", args: { data: JSON.stringify(data) }, freeze: true, freeze_message: __("Project ban raha hai...") };
@@ -2037,10 +2039,40 @@ class VeneerScan {
 				if (!r.message) return;
 				this.np_result = r.message;
 				this.np = null;
+				if (with_advance) { this.np_pay(); return; }  // straight on to the advance
 				this.view = "npdone";
 				this.render();
 			});
-		});
+		};
+		if (np.edit) {
+			frappe.confirm(`${head}<br><br>${(np.bills || []).some((b) => b.docstatus === 1) ? __("Purana bill cancel ho kar naya banega. Pakka?") : __("Order aur draft bill badal jayenge. Pakka?")}`, () => save(false));
+			return;
+		}
+		// a new project always asks about the advance first: yes -> project, then the advance screen;
+		// no -> one more check "without advance?" before the project is made
+		const d = new frappe.ui.Dialog({ title: __("Project banana hai"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+		d.fields_dict.h.$wrapper.html(`${head}
+			<div style="margin-top:6px"><small>${this.is_manager() ? __("Project, Sales Order aur Bill (submit) banenge.") : __("Project, Sales Order aur Draft Bill banenge.")}</small></div>
+			<div style="font-weight:600;font-size:15px;margin:14px 0 8px">${__("Is project ka advance aaya hai?")}</div>
+			<div style="display:flex;gap:8px">
+				<button class="btn btn-success vs-adv-y" style="flex:1">💰 ${__("Haan, advance aaya")}</button>
+				<button class="btn btn-default vs-adv-n" style="flex:1">${__("Nahi aaya")}</button></div>`);
+		d.$wrapper.find(".vs-adv-y").on("click", () => { d.hide(); save(true); });
+		d.$wrapper.find(".vs-adv-n").on("click", () => { d.hide(); frappe.confirm(`<b>${__("Bina advance ke project bana dun?")}</b>`, () => save(false)); });
+		d.show();
+	}
+
+	np_pay() {
+		// the advance for the project just made: into its bill when submitted, else on its Sales Order
+		const r = this.np_result;
+		this.bill = r.submitted
+			? { kind: "bill", name: r.invoice, customer: r.customer, customer_name: r.customer_name, outstanding: r.total, total: r.total, pending_amount: 0 }
+			: { kind: "advance", name: r.sales_order, customer: r.customer, customer_name: r.customer_name, outstanding: r.total, pending_amount: 0 };
+		this.pay_back = { npdone: true };
+		this.pay_state = null;
+		this.pay_mode = null;
+		this.view = "pay";
+		this.render();
 	}
 
 	view_npdone() {
@@ -2052,6 +2084,11 @@ class VeneerScan {
 			<div class="vs-center"><b>${this.esc(r.customer_name)}</b><br>${this.esc(r.project_name)}</div>
 			<div class="vs-center vs-muted">${__("Bill")}: <b>${format_currency(r.total)}</b>${r.discount ? ` (${__("Discount")} ${format_currency(r.discount)})` : ""}
 				&middot; ${r.submitted ? __("Submit ho gaya") : __("Draft: owner submit karenge")}</div>
+			${r.edited ? "" : r.advance
+				? `<div class="vs-center" style="color:var(--green-600)">💰 ${__("Advance")}: <b>${format_currency(r.advance.amount)}</b> (${r.advance.mode === "online" ? __("Online") : __("Cash")})
+					&middot; ${r.advance.status === "pending" ? __("owner ke confirm karne par darj hoga") : this.esc(r.advance.name)}</div>`
+				: `<div class="vs-center vs-muted">${__("Advance: nahi aaya")}</div>
+					<button class="btn btn-success vs-npadv" style="width:100%;margin-bottom:8px">💰 ${__("Advance daalein")}</button>`}
 			<div class="vs-center">
 				<a class="btn btn-default" href="/app/project/${encodeURIComponent(r.project)}">${this.esc(r.project)}</a>
 				<a class="btn btn-default" href="/app/sales-order/${encodeURIComponent(r.sales_order)}">${this.esc(r.sales_order)}</a>
@@ -2062,6 +2099,7 @@ class VeneerScan {
 			<button class="btn vs-big vs-light vs-new">${__("Wapis shuru par")}</button>`);
 		this.$root.find(".vs-npshare").on("click", (e) => this.share(r.invoice, $(e.currentTarget).attr("data-h")));
 		this.$root.find(".vs-npopen").on("click", () => this.open_project(r.project));
+		this.$root.find(".vs-npadv").on("click", () => this.np_pay());
 		this.$root.find(".vs-new").on("click", () => { this.reset(); this.render(); });
 	}
 

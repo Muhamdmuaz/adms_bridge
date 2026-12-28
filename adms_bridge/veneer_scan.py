@@ -3051,11 +3051,10 @@ def project_payment_target(project):
 
 @frappe.whitelist()
 def record_advance(sales_order, mode, amount, reference=None, image=None, posting_date=None):
-	"""Owner: money for a project whose bill is not submitted yet - an advance against its Sales Order (whatever is
-	more than the order's remaining value stays as the project's advance)."""
+	"""Money for a project whose bill is not submitted yet - an advance against its Sales Order (whatever is
+	more than the order's remaining value stays as the project's advance). The owner's is booked at once; anyone
+	else's (e.g. an advance taken while making the project) waits as a draft until the owner confirms it."""
 	_check_role()
-	if not _is_owner():
-		frappe.throw(_("Project ki payment sirf owner daal sakta hai."), frappe.PermissionError)
 	from erpnext.accounts.party import get_party_account
 
 	so = frappe.get_doc("Sales Order", sales_order)
@@ -3094,10 +3093,18 @@ def record_advance(sales_order, mode, amount, reference=None, image=None, postin
 			", " + so.project if so.project else "", _user_label(frappe.session.user)),
 		"references": [{"reference_doctype": "Sales Order", "reference_name": so.name, "allocated_amount": alloc}] if alloc > 0 else [],
 	})
+	pe.flags.ignore_permissions = True
 	pe.insert()
 	_save_picture(image, None, "Payment Entry", pe.name)
-	pe.submit()
-	return {"name": pe.name, "status": "booked", "outstanding": _project_due(so.project) if so.project else flt(due - amount, 2)}
+	if _is_owner():
+		pe.submit()
+		status = "booked"
+	else:
+		status = "pending"
+		_notify_owners(_("Confirm karein: {0} ne {1} Rs {2} advance liya - {3} ({4}{5})").format(
+			_user_label(frappe.session.user), "Cash" if mode == "cash" else "Online", frappe.utils.fmt_money(amount, precision=0),
+			so.customer_name, so.name, ", " + so.project if so.project else ""), "Payment Entry", pe.name)
+	return {"name": pe.name, "status": status, "outstanding": _project_due(so.project) if so.project else flt(due - amount, 2)}
 
 
 @frappe.whitelist()
