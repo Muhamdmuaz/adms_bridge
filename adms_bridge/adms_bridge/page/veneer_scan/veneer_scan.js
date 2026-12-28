@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.32.4"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.32.5"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -554,6 +554,7 @@ class VeneerScan {
 		const d = new frappe.ui.Dialog({
 			title: __("Waste se sale"),
 			fields: [
+				{ fieldtype: "HTML", fieldname: "wpick", options: `<button class="btn btn-default btn-sm vs-wsale-pick">🪵 ${__("Lakdi chunein")}</button>` },
 				{ fieldtype: "Link", fieldname: "wood", options: "Item", reqd: 1, label: __("Lakdi (bill par yehi naam aayega)"),
 					get_query: () => ({ filters: { has_batch_no: 1, disabled: 0 } }) },
 				{ fieldtype: "Small Text", fieldname: "sizes", label: __("Sizes: har line par L x W x pieces (jaise 40-3 x 12 x 5)") },
@@ -579,6 +580,11 @@ class VeneerScan {
 				${r.bad.length ? `<div class="vs-warn-txt">${__("Samajh nahi aayi")}: ${this.esc(r.bad.join(", "))}</div>` : ""}</div>` : "");
 		};
 		d.fields_dict.sizes.$input && d.fields_dict.sizes.$input.on("input", recalc);
+		d.fields_dict.wpick.$wrapper.on("click", ".vs-wsale-pick", () => {
+			const go = (w) => this.wood_dialog((w.items || []).map((x) => ({ value: x.name, en: x.item_name, ur: x.ur })), (v) => d.set_value("wood", v));
+			if (this.wood_cache) return go(this.wood_cache);
+			frappe.call({ method: VS_API + "wood_list" }).then((r) => { this.wood_cache = r.message || {}; go(this.wood_cache); });
+		});
 		d.show();
 	}
 
@@ -1756,6 +1762,33 @@ class VeneerScan {
 		return flt(this.np.lines.reduce((a, l) => a + this.np_amount(l), 0), 2);
 	}
 
+	wood_dialog(list, onpick) {
+		// list: [{value, en, ur}] - tap a wood; search works in Urdu and in English
+		const d = new frappe.ui.Dialog({ title: __("Lakdi chunein"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+		const $h = d.fields_dict.h.$wrapper;
+		$h.html(`<input type="search" class="form-control vs-wsrch" placeholder="${__("Talaash karein (Urdu ya English)")}" style="margin-bottom:8px">
+			<div class="vs-wlist" style="max-height:55vh;overflow-y:auto"></div>`);
+		const draw = (q) => {
+			q = (q || "").trim().toLowerCase();
+			const rows = list.filter((w) => !q || (w.en || "").toLowerCase().includes(q) || (w.ur || "").includes(q));
+			$h.find(".vs-wlist").html(rows.map((w) => `<button class="btn btn-default vs-wpick" data-v="${this.esc(w.value)}"
+				style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;margin-bottom:6px;white-space:normal">
+				<span dir="rtl" style="font-size:17px">${this.esc(w.ur || w.en)}</span><small style="opacity:.75">${this.esc(w.en)}</small></button>`).join("")
+				|| `<div class="vs-muted">${__("Kuch nahi mila")}</div>`);
+		};
+		draw("");
+		$h.on("input", ".vs-wsrch", (e) => draw(e.target.value));
+		$h.on("click", ".vs-wpick", (e) => { d.hide(); onpick($(e.currentTarget).attr("data-v")); });
+		d.show();
+	}
+
+	wood_ur_text(txt) {
+		// "Walnut Burl + Sapelli" -> its Urdu reading (for Urdu users, under the English the bill will show)
+		const m = {};
+		((this.np_data || {}).wood_names || []).forEach((w) => { if (w.ur) m[w.en.toLowerCase()] = w.ur; });
+		return (txt || "").split(/\s*\+\s*/).map((p) => m[p.trim().toLowerCase()] || p.trim()).filter(Boolean).join(" + ");
+	}
+
 	np_wood(l) {
 		if (l.kind === "other") return (l.text || [])[0] || l.item_code || "";
 		if (l.kind === "sheet") return `${l.company || ""} ${l.mm}mm MDF Sheet`.trim();
@@ -1852,10 +1885,12 @@ class VeneerScan {
 			const waste = cint(l.waste);
 			return `<div class="vs-card vs-npl">${head("🪵", __("Veneer dena (customer ko)"))}
 				<label class="vs-npchk"><input type="checkbox" class="vs-np-lc" data-i="${i}" data-f="waste" ${waste ? "checked" : ""} ${old ? "disabled" : ""}> ${__("Waste se dena hai")}</label>
-				${waste ? `<input class="form-control vs-np-l" data-i="${i}" data-f="wood" value="${this.esc(l.wood)}" placeholder="${__("Lakdi (bill par yehi naam aayega)")}">
+				${waste ? `<div style="display:flex;gap:6px"><input class="form-control vs-np-l" data-i="${i}" data-f="wood" value="${this.esc(l.wood)}" placeholder="${__("Lakdi (bill par yehi naam aayega)")}">
+					<button class="btn btn-default btn-sm vs-npwp" data-i="${i}" style="white-space:nowrap">🪵 ${__("Lakdi chunein")}</button></div>${this.UR ? `<div class="vs-muted vs-npwur" data-i="${i}" dir="rtl">${this.esc(this.wood_ur_text(l.wood))}</div>` : ""}
 					<div class="vs-muted"><small>${__("Waste stock")}: ${this.num(D.waste)} sqft</small></div>`
-				: `<select class="form-control vs-np-l" data-i="${i}" data-f="item_code" ${old ? "disabled" : ""}><option value="">${__("Lakdi chunein")}</option>
-					${(D.woods || []).map((w) => `<option value="${this.esc(w.name)}" ${w.name === l.item_code ? "selected" : ""}>${this.esc(w.item_name)}</option>`).join("")}</select>
+				: `<div style="display:flex;gap:6px"><select class="form-control vs-np-l" data-i="${i}" data-f="item_code" ${old ? "disabled" : ""}><option value="">${__("Lakdi chunein")}</option>
+					${(D.woods || []).map((w) => `<option value="${this.esc(w.name)}" ${w.name === l.item_code ? "selected" : ""}>${this.esc(this.UR && w.ur ? w.ur + " — " + w.item_name : w.item_name)}</option>`).join("")}</select>
+					${old ? "" : `<button class="btn btn-default btn-sm vs-npwi" data-i="${i}" style="white-space:nowrap">🪵 ${__("Lakdi chunein")}</button>`}</div>
 					<div class="vs-muted"><small>${__("Project banne ke baad card par 'Veneer do (scan)' se bundles chunein.")}</small></div>`}
 				${sizes(false)}
 				${rate("sqft")}</div>`;
@@ -1864,7 +1899,8 @@ class VeneerScan {
 		return `<div class="vs-card vs-npl">${head("🛠", __("Kaam"))}
 			<select class="form-control vs-np-l" data-i="${i}" data-f="item_code" ${old ? "disabled" : ""}>
 				${(D.work || []).map((w) => `<option value="${this.esc(w.name)}" ${w.name === l.item_code ? "selected" : ""}>${this.esc(w.item_name || w.name)}</option>`).join("")}</select>
-			<input class="form-control vs-np-l" data-i="${i}" data-f="wood" value="${this.esc(l.wood)}" placeholder="${__("Lakdi (jaise Walnut Burl + Sapelli)")}" style="margin-top:6px">
+			<div style="display:flex;gap:6px;margin-top:6px"><input class="form-control vs-np-l" data-i="${i}" data-f="wood" value="${this.esc(l.wood)}" placeholder="${__("Lakdi (jaise Walnut Burl + Sapelli)")}">
+				<button class="btn btn-default btn-sm vs-npwp" data-i="${i}" style="white-space:nowrap">🪵 ${__("Lakdi chunein")}</button></div>${this.UR ? `<div class="vs-muted vs-npwur" data-i="${i}" dir="rtl">${this.esc(this.wood_ur_text(l.wood))}</div>` : ""}
 			<label class="vs-npchk"><input type="checkbox" class="vs-np-lc" data-i="${i}" data-f="customer_sheet" ${cs ? "checked" : ""}> ${__("Customer apni sheet laya hai")}</label>
 			${sizes(cs)}
 			${rate("sqft")}</div>`;
@@ -1960,7 +1996,20 @@ class VeneerScan {
 		this.$root.find(".vs-np-l").on("input change", (e) => {
 			const $e = $(e.currentTarget), l = np.lines[cint($e.attr("data-i"))];
 			l[$e.attr("data-f")] = $e.val();
+			if ($e.attr("data-f") === "wood") this.$root.find(`.vs-npwur[data-i="${$e.attr("data-i")}"]`).text(this.wood_ur_text(l.wood));
 			this.np_calc();
+		});
+		this.$root.find(".vs-npwp").on("click", (e) => {
+			const i = $(e.currentTarget).attr("data-i");
+			this.wood_dialog(((this.np_data || {}).wood_names || []).map((w) => ({ value: w.en, en: w.en, ur: w.ur })), (v) => {
+				const $in = this.$root.find(`.vs-np-l[data-i="${i}"][data-f="wood"]`), cur = ($in.val() || "").trim();
+				$in.val(cur ? `${cur} + ${v}` : v).trigger("input");
+			});
+		});
+		this.$root.find(".vs-npwi").on("click", (e) => {
+			const i = $(e.currentTarget).attr("data-i");
+			this.wood_dialog(((this.np_data || {}).woods || []).map((w) => ({ value: w.name, en: w.item_name, ur: w.ur })),
+				(v) => this.$root.find(`select.vs-np-l[data-i="${i}"][data-f="item_code"]`).val(v).trigger("change"));
 		});
 		this.$root.find(".vs-np-lc").on("change", (e) => {
 			const $e = $(e.currentTarget), l = np.lines[cint($e.attr("data-i"))];

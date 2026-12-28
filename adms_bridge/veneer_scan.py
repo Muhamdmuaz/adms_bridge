@@ -1407,10 +1407,39 @@ def project_form():
 		if m:
 			sheets.append(m.group(1))
 	sheets.sort(key=flt)
-	woods = frappe.get_all("Item", filters={"disabled": 0, "has_batch_no": 1, "item_name": ["not like", "%(Old)%"],
+	w = _wood_lists()
+	return {"work": work, "sheets": sheets, "woods": w["items"], "wood_names": w["names"], "waste": _waste_available(),
+		"manager": _is_manager(), "owner": _is_owner(), "sheet_company": SHEET_COMPANY}
+
+
+def _wood_base(name):
+	"""'Sapelli 0.6mm' -> 'Sapelli', 'Bamboo (AF) 0.6mm' -> 'Bamboo': the wood's own name, as written on bills."""
+	n = re.sub(r"\s*\([^)]*\)", "", name or "")
+	return re.sub(r"\s*\d+(?:\.\d+)?\s*(?:mm)?\s*$", "", n).strip()
+
+
+def _wood_lists():
+	"""Veneer woods with their Urdu names, for staff who read Urdu (Yaqoob). The Urdu name of a wood is an ERP
+	Translation (language ur) of its English name - add one there for a new wood; without it the English shows.
+	items: the bundle items {name, item_name, ur}; names: the woods without thickness {en, ur} (bill text)."""
+	items = frappe.get_all("Item", filters={"disabled": 0, "has_batch_no": 1, "item_name": ["not like", "%(Old)%"],
 		"name": ["not like", "ZZ%"]}, fields=["name", "item_name"], order_by="item_name asc")
-	return {"work": work, "sheets": sheets, "woods": woods, "waste": _waste_available(), "manager": _is_manager(),
-		"owner": _is_owner(), "sheet_company": SHEET_COMPANY}
+	bases = sorted({_wood_base(i.item_name) for i in items} - {""})
+	ur = {}
+	if bases:
+		ur = {t.source_text: t.translated_text for t in frappe.get_all("Translation",
+			filters={"language": "ur", "source_text": ["in", bases]}, fields=["source_text", "translated_text"])}
+	for i in items:
+		b = _wood_base(i.item_name)
+		i.ur = (ur[b] + i.item_name[len(b):]) if ur.get(b) and i.item_name.startswith(b) else ""
+	return {"items": items, "names": [{"en": b, "ur": ur.get(b, "")} for b in bases]}
+
+
+@frappe.whitelist()
+def wood_list():
+	"""The woods with Urdu names, for the wood picker (waste sale on the scan screen)."""
+	_check_role()
+	return _wood_lists()
 
 
 def _form_sizes(sizes, customer_sheet=False):
