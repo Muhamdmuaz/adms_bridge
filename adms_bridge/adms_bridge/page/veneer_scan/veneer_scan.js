@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.32.6"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.32.7"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -1821,44 +1821,11 @@ class VeneerScan {
 	}
 
 	np_note() {
-		// the Note (terms) for the order and the bill, in the house style; customer-facing: the wood only, never
-		// where the veneer came from, and no total (the bill shows the rounded total itself)
-		const out = [];
-		const n = (v) => this.num(this.parse_inch(v));
-		const sizes = (l) => (l.sizes || []).filter((z) => this.np_zsqft(z) > 0);
-		this.np.lines.forEach((l) => {
-			const q = this.np_qty(l);
-			if (!q) return;
-			const rate = this.np_money(l.rate);
-			if (l.kind === "work") {
-				const zs = sizes(l);
-				const pcs = zs.reduce((a, z) => a + flt(z.pcs), 0);
-				const sz = zs.map((z) => `${n(z.L)} x ${n(z.W)}${flt(z.pcs) !== 1 ? ` x ${this.num(z.pcs)}` : ""}`).join(", ");
-				let t = this.np_perpc(l)
-					? `${(l.item_code || "").toLowerCase()} in ${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""}: ${this.num(q)} ${q === 1 ? "piece" : "pieces"} @ Rs ${rate} per piece.`
-					: `${(l.item_code || "").toLowerCase()} in ${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""} (${pcs ? `${this.num(pcs)} ${pcs === 1 ? "piece" : "pieces"} = ` : ""}${this.num(q)} sqft) @ Rs ${rate} per sqft.`;
-				if (cint(l.customer_sheet)) {
-					const sh = zs.filter((z) => this.parse_inch(z.sL) && this.parse_inch(z.sW)).map((z) => `${n(z.sL)} x ${n(z.sW)}`).join(", ");
-					t += ` Sheet provided by the customer${sh ? ` (${sh})` : ""}; charged on the design size only.`;
-				}
-				out.push(t.charAt(0).toUpperCase() + t.slice(1));
-			} else if (l.kind === "sheet") {
-				out.push(`${this.num(q)} ${this.np_wood(l)}${q === 1 ? "" : "s"} @ Rs ${rate} each.`);
-			} else if (l.kind === "other") {
-				out.push(`${this.np_wood(l)} - ${this.num(q)} @ Rs ${rate}.`);
-			} else {
-				const sz = sizes(l).map((z) => `${n(z.L)} x ${n(z.W)} x ${this.num(z.pcs)}`).join(", ");
-				out.push(`${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""} (${this.num(q)} sqft) @ Rs ${rate} per sqft.`);
-			}
-		});
-		const disc = flt(this.np.discount);
-		if (disc > 0) out.push(`Discount: Rs ${this.np_money(disc)}.`);
-		if (out.length) {
-			out[0] = `Note: ${out[0]}`;
-			out.push("Goods must be inspected at the factory before taking delivery.");
-			out.push("We are not responsible for any damage after goods leave our premises.");
-		}
-		return out.join("\n");
+		// the Note (terms) for the order and the bill: only the house's standard lines. Item details are not
+		// repeated here (the bill's own lines show them); anything extra is typed into the Note box by hand.
+		if (!this.np.lines.some((l) => this.np_qty(l))) return "";
+		return ["Goods must be inspected at the factory before taking delivery.",
+			"We are not responsible for any damage after goods leave our premises."].join("\n");
 	}
 
 	np_line_html(l, i) {
