@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.32.5"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.32.6"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -1748,10 +1748,27 @@ class VeneerScan {
 		return flt((this.parse_inch(z.L) * this.parse_inch(z.W) * flt(z.pcs)) / 144, 3);
 	}
 
-	np_qty(l) {
-		if (l.kind === "sheet" || l.kind === "other") return flt(l.qty, 3);
+	np_sqft(l) {
 		if (cint(l.sqft_mode)) return flt(l.sqft, 3);
 		return flt((l.sizes || []).reduce((a, z) => a + this.np_zsqft(z), 0), 3);
+	}
+
+	np_pcs(l) {
+		return (l.sizes || []).filter((z) => this.np_zsqft(z) > 0).reduce((a, z) => a + flt(z.pcs), 0);
+	}
+
+	np_perpc(l) {
+		return l.kind === "work" && cint(l.per_piece);
+	}
+
+	np_qty(l) {
+		if (l.kind === "sheet" || l.kind === "other") return flt(l.qty, 3);
+		if (this.np_perpc(l)) return flt(l.pqty, 3) || this.np_pcs(l);  // billed per piece / set
+		return this.np_sqft(l);
+	}
+
+	np_unit(l) {
+		return l.kind === "sheet" ? __("sheet") : this.np_perpc(l) ? __("piece") : "sqft";
 	}
 
 	np_amount(l) {
@@ -1817,7 +1834,9 @@ class VeneerScan {
 				const zs = sizes(l);
 				const pcs = zs.reduce((a, z) => a + flt(z.pcs), 0);
 				const sz = zs.map((z) => `${n(z.L)} x ${n(z.W)}${flt(z.pcs) !== 1 ? ` x ${this.num(z.pcs)}` : ""}`).join(", ");
-				let t = `${(l.item_code || "").toLowerCase()} in ${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""} (${pcs ? `${this.num(pcs)} ${pcs === 1 ? "piece" : "pieces"} = ` : ""}${this.num(q)} sqft) @ Rs ${rate} per sqft.`;
+				let t = this.np_perpc(l)
+					? `${(l.item_code || "").toLowerCase()} in ${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""}: ${this.num(q)} ${q === 1 ? "piece" : "pieces"} @ Rs ${rate} per piece.`
+					: `${(l.item_code || "").toLowerCase()} in ${this.np_wood(l) || "-"} veneer${sz ? `, size ${sz}` : ""} (${pcs ? `${this.num(pcs)} ${pcs === 1 ? "piece" : "pieces"} = ` : ""}${this.num(q)} sqft) @ Rs ${rate} per sqft.`;
 				if (cint(l.customer_sheet)) {
 					const sh = zs.filter((z) => this.parse_inch(z.sL) && this.parse_inch(z.sW)).map((z) => `${n(z.sL)} x ${n(z.sW)}`).join(", ");
 					t += ` Sheet provided by the customer${sh ? ` (${sh})` : ""}; charged on the design size only.`;
@@ -1902,15 +1921,20 @@ class VeneerScan {
 			<div style="display:flex;gap:6px;margin-top:6px"><input class="form-control vs-np-l" data-i="${i}" data-f="wood" value="${this.esc(l.wood)}" placeholder="${__("Lakdi (jaise Walnut Burl + Sapelli)")}">
 				<button class="btn btn-default btn-sm vs-npwp" data-i="${i}" style="white-space:nowrap">🪵 ${__("Lakdi chunein")}</button></div>${this.UR ? `<div class="vs-muted vs-npwur" data-i="${i}" dir="rtl">${this.esc(this.wood_ur_text(l.wood))}</div>` : ""}
 			<label class="vs-npchk"><input type="checkbox" class="vs-np-lc" data-i="${i}" data-f="customer_sheet" ${cs ? "checked" : ""}> ${__("Customer apni sheet laya hai")}</label>
+			<label class="vs-npchk"><input type="checkbox" class="vs-np-lc" data-i="${i}" data-f="per_piece" ${cint(l.per_piece) ? "checked" : ""}> ${__("Rate per piece (No's)")}</label>
 			${sizes(cs)}
-			${rate("sqft")}</div>`;
+			${cint(l.per_piece) ? `<div class="vs-wrow"><span class="vs-npzl">${__("Bill par kitne piece / set")}</span>
+				<input class="form-control vs-np-l vs-nppq" data-i="${i}" data-f="pqty" inputmode="decimal" value="${this.esc(l.pqty || "")}" placeholder="${this.num(this.np_pcs(l))}" style="width:80px"></div>
+				<div class="vs-muted"><small>${__("Khali chhorein to sizes ke saare piece gine jayenge. Bill par sizes bina sqft ke aayenge.")}</small></div>` : ""}
+			${rate(cint(l.per_piece) ? __("piece") : "sqft")}</div>`;
 	}
 
 	np_calc() {
 		const np = this.np;
 		np.lines.forEach((l, i) => {
 			const q = this.np_qty(l);
-			this.$root.find(`.vs-npq[data-i="${i}"]`).text(q ? `${this.num(q)} ${l.kind === "sheet" ? __("sheet") : "sqft"}` : "");
+			this.$root.find(`.vs-npq[data-i="${i}"]`).text(q ? `${this.num(q)} ${this.np_unit(l)}${this.np_perpc(l) && this.np_sqft(l) ? ` (${this.num(this.np_sqft(l))} sqft)` : ""}` : "");
+			if (this.np_perpc(l)) this.$root.find(`.vs-nppq[data-i="${i}"]`).attr("placeholder", this.num(this.np_pcs(l)));
 			this.$root.find(`.vs-npa[data-i="${i}"]`).text(q && flt(l.rate) ? format_currency(this.np_amount(l)) : "");
 			(l.sizes || []).forEach((z, k) => this.$root.find(`.vs-npzs[data-i="${i}"][data-z="${k}"]`).text(this.np_zsqft(z) ? this.num(this.np_zsqft(z)) : ""));
 		});
@@ -2068,6 +2092,7 @@ class VeneerScan {
 			if (l.kind === "veneer" && cint(l.waste) && !(l.wood || "").trim()) bad.push(__("Waste wale veneer ki lakdi likhein."));
 			if (l.kind === "sheet" && !flt(l.mm)) bad.push(__("Sheet ki motai (mm) likhein."));
 			if (!this.np_qty(l)) bad.push(__("{0}: size / qty likhein.", [this.esc(w)]));
+			if (this.np_perpc(l) && !this.np_sqft(l)) bad.push(__("{0}: sizes likhein (bill par aayenge).", [this.esc(w)]));
 			if (!(flt(l.rate) > 0)) bad.push(__("{0}: rate likhein.", [this.esc(w)]));
 		});
 		const tot = this.np_total(), disc = flt(np.discount);
@@ -2075,7 +2100,7 @@ class VeneerScan {
 		const note = np.note_touched ? np.note : this.np_note();
 		if (!(note || "").trim()) bad.push(__("Note likhna zaroori hai."));
 		if (bad.length) { frappe.msgprint({ title: __("Ye theek karein"), indicator: "red", message: [...new Set(bad)].join("<br>") }); return; }
-		const summary = np.lines.map((l) => `${this.esc(this.np_wood(l))} &middot; ${this.num(this.np_qty(l))} ${l.kind === "sheet" ? __("sheet") : "sqft"} @ ${format_currency(l.rate)} = <b>${format_currency(this.np_amount(l))}</b>`).join("<br>");
+		const summary = np.lines.map((l) => `${this.esc(this.np_wood(l))} &middot; ${this.num(this.np_qty(l))} ${this.np_unit(l)} @ ${format_currency(l.rate)} = <b>${format_currency(this.np_amount(l))}</b>`).join("<br>");
 		const head = `<b>${this.esc(np.customer.customer_name)}</b>${np.title ? ` &middot; ${this.esc(np.title)}` : ""}<br>${summary}
 			${disc ? `<br>${__("Discount")}: - ${format_currency(disc)}` : ""}<br><b>${__("Bill")}: ${format_currency(tot - disc)}</b>`;
 		const data = { customer: np.customer.name, title: np.title, discount: disc, note,

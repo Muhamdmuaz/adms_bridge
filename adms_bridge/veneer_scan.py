@@ -1007,6 +1007,8 @@ def _sale_for_edit(doctype, name):
 
 
 _SIZE_LINE = re.compile(r"^\s*([\d.]+)\s*x\s*([\d.]+)\s*x\s*([\d.]+)\s*=\s*([\d.]+)")
+PIECE_UOM = "No's"  # per-piece kaam lines are billed in this unit
+_SIZE_LINE_NOSQFT = re.compile(r"^\s*([\d.]+)\s*x\s*([\d.]+)\s*x\s*([\d.]+)\s*$")  # per-piece line
 
 
 @frappe.whitelist()
@@ -1463,11 +1465,13 @@ def _form_sizes(sizes, customer_sheet=False):
 	return out
 
 
-def _size_desc(wood, sizes):
-	"""Bill / order line: the wood first, then each size on its own line (the customer's sheet under its size)."""
+def _size_desc(wood, sizes, show_sqft=True):
+	"""Bill / order line: the wood first, then each size on its own line (the customer's sheet under its size).
+	A per-piece line (charged per piece, not per sqft) shows the sizes without their sqft."""
 	parts = ["<p>{0}</p>".format(frappe.utils.escape_html(wood))]
 	for z in sizes:
-		parts.append("<p>{0:g} x {1:g} x {2:g} = {3:g}</p>".format(z.L, z.W, z.pcs, z.sqft))
+		parts.append("<p>{0:g} x {1:g} x {2:g} = {3:g}</p>".format(z.L, z.W, z.pcs, z.sqft) if show_sqft
+			else "<p>{0:g} x {1:g} x {2:g}</p>".format(z.L, z.W, z.pcs))
 		if z.sL and (abs(z.sL - z.L) > 0.001 or abs(z.sW - z.W) > 0.001):
 			parts.append("<p>Customer sheet: {0:g} x {1:g}</p>".format(z.sL, z.sW))
 	return '<div class="ql-editor read-mode">{0}</div>'.format("".join(parts))
@@ -1519,13 +1523,20 @@ def _project_rows(d, delivery, old_rows=None):
 			if not wood:
 				frappe.throw(_("Har kaam ki lakdi likhein (jaise Walnut Burl)."))
 			sizes = _form_sizes(ln.sizes, cint(ln.customer_sheet))
+			per_piece = cint(ln.per_piece)
 			if sizes:
-				qty, desc = flt(sum(z.sqft for z in sizes), 3), _size_desc(wood, sizes)
+				qty, desc = flt(sum(z.sqft for z in sizes), 3), _size_desc(wood, sizes, show_sqft=not per_piece)
 			elif old and flt(ln.sqft) > 0:
 				qty, desc = flt(ln.sqft, 3), old.description
 			else:
 				frappe.throw(_("{0}: size likhein (L x W x pieces).").format(wood))
 			wh = FG_WAREHOUSE
+			if per_piece:
+				# charged per piece / set: the bill shows No's; qty x conversion stays the SQFT made
+				sqft = qty
+				qty = flt(ln.pqty, 3) or flt(sum(z.pcs for z in sizes), 3)
+				if qty <= 0:
+					frappe.throw(_("{0}: kitne piece / set ka bill banega, likhein.").format(wood))
 		elif kind == "sheet":
 			item = _sheet_item(ln.mm)
 			wood = "{0} {1:g}mm MDF Sheet".format((ln.company or SHEET_COMPANY).strip(), flt(ln.mm, 2))
@@ -1558,8 +1569,14 @@ def _project_rows(d, delivery, old_rows=None):
 			frappe.throw(_("{0}: qty / size likhein.").format(wood))
 		if rate <= 0:
 			frappe.throw(_("{0}: rate likhein.").format(wood))
-		row = {"item_code": item, "qty": qty, "uom": old.uom if old else frappe.get_cached_value("Item", item, "stock_uom"),
-			"conversion_factor": flt(old.conversion_factor) if old else 1, "rate": rate, "price_list_rate": rate,
+		uom = old.uom if old else frappe.get_cached_value("Item", item, "stock_uom")
+		cf = flt(old.conversion_factor) if old else 1
+		if kind == "work":
+			if cint(ln.per_piece):
+				uom, cf = PIECE_UOM, flt(sqft / qty, 6) if sqft > 0 else 1
+			elif uom == PIECE_UOM:
+				uom, cf = frappe.get_cached_value("Item", item, "stock_uom"), 1  # back from per piece to per sqft
+		row = {"item_code": item, "qty": qty, "uom": uom, "conversion_factor": cf, "rate": rate, "price_list_rate": rate,
 			"discount_percentage": 0, "description": desc, "warehouse": wh, "delivery_date": delivery, "so_item": ln.so_item or None}
 		if item == WASTE_ITEM:
 			row["item_name"] = wood  # the bill shows the wood only, never that it is waste
@@ -1702,6 +1719,11 @@ def _parse_sizes(txt):
 		if m:
 			sizes.append({"L": m.group(1), "W": m.group(2), "pcs": m.group(3), "sL": "", "sW": "", "sqft": flt(m.group(4), 3)})
 			continue
+		m = _SIZE_LINE_NOSQFT.match(t)
+		if m:
+			sizes.append({"L": m.group(1), "W": m.group(2), "pcs": m.group(3), "sL": "", "sW": "",
+				"sqft": flt(flt(m.group(1)) * flt(m.group(2)) * flt(m.group(3)) / 144, 3)})
+			continue
 		m = _SHEET_LINE.match(t)
 		if m and sizes:
 			sizes[-1]["sL"], sizes[-1]["sW"], cs = m.group(1), m.group(2), 1
@@ -1733,7 +1755,14 @@ def project_edit_data(project):
 		if frappe.get_cached_value("Item", it.item_code, "default_bom") and frappe.get_cached_value("Item", it.item_code, "stock_uom") == "SQFT":
 			sizes, cs, ok = _parse_sizes(txt[1:])
 			ln.update(kind="work", item_code=it.item_code, wood=txt[0] if txt else "", customer_sheet=cs)
-			if ok and abs(sum(z["sqft"] for z in sizes) - flt(it.qty)) < 0.01:
+			if it.uom == PIECE_UOM:
+				# per piece: the sizes are only the line's text, the bill qty is the pieces / sets
+				ln.update(per_piece=1, pqty=flt(it.qty, 3))
+				if ok:
+					ln["sizes"] = sizes
+				else:
+					ln.update(sizes=[], sqft=flt(it.stock_qty, 3), sqft_mode=1, text=txt)
+			elif ok and abs(sum(z["sqft"] for z in sizes) - flt(it.qty)) < 0.01:
 				ln["sizes"] = sizes
 			else:
 				ln.update(sizes=[], sqft=flt(it.qty, 3), sqft_mode=1, text=txt)
@@ -1833,11 +1862,12 @@ def update_project(project, data):
 	# a draft Work Order follows its line's new qty
 	for r in items:
 		o = old_rows.get(r["so_item"]) if r["so_item"] else None
-		if not o or abs(flt(r["qty"]) - flt(o.qty)) <= 0.0005:
+		new_stock = flt(r["qty"]) * (flt(r["conversion_factor"]) or 1)
+		if not o or abs(new_stock - flt(o.qty) * (flt(o.conversion_factor) or 1)) <= 0.0005:
 			continue
 		for w in frappe.get_all("Work Order", filters={"sales_order_item": o.name, "docstatus": 0}, pluck="name"):
 			wo = frappe.get_doc("Work Order", w)
-			wo.qty = flt(r["qty"]) * (flt(o.conversion_factor) or 1)
+			wo.qty = new_stock
 			wo.flags.ignore_permissions = True
 			wo.save()
 	title = (d.title or "").strip()
