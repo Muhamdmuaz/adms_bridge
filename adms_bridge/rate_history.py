@@ -1,0 +1,126 @@
+"""Purane rate: what past bills charged for the same veneer - for this customer and for others.
+
+Plain functions (no frappe) so they can be tested alone; veneer_scan.rate_history reads the bills and calls build().
+Woods are read out of the free text of bill lines, where one wood is spelled many ways (Sheesham, Sheehsam, Mapple).
+"""
+import difflib
+import html
+import re
+
+# one spelling per wood word; the words of the ERP's own veneer items are added to these at run time
+SPECIES = ("walnut", "maple", "shesham", "sapelli", "mohagony", "padouk", "beech", "oak", "ash", "teak", "ebony", "mappa",
+	"zebrano", "anigre", "wenge", "cherry", "rosewood", "bamboo", "larch", "imbuya", "bocote", "ziricote", "eucalyptus")
+ALIAS = {"mahogany": "mohagony", "mahagony": "mohagony", "mohogany": "mohagony", "sheesham": "shesham", "spali": "sapelli",
+	"sapali": "sapelli", "sapele": "sapelli", "padok": "padouk", "padauk": "padouk", "beach": "beech", "anigray": "anigre",
+	"anegre": "anigre", "mapa": "mappa", "bural": "burl", "burrl": "burl"}
+FIGURE = ("burl", "crotch")
+SHADE = ("red", "white", "smoked", "silver", "olive", "tiger", "yellow", "gray")
+NOT_WOOD = set(FIGURE) | set(SHADE) | {"dye", "dyed", "black", "veneer", "straight", "flower", "rough", "short", "length", "quater",
+	"beam", "super", "golden", "figured", "european", "african", "amara", "amber", "burma", "santos", "wood", "pommele", "test",
+	"plain", "waste", "batch", "pine", "gum"}
+_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*[x*]\s*(\d+(?:\.\d+)?)(?:\s*[x*]\s*(\d+(?:\.\d+)?))?", re.I)
+
+
+def text_lines(desc):
+	t = html.unescape(re.sub(r"<[^>]+>", "\n", desc or "")).replace("\xa0", " ")
+	return [re.sub(r"\s+", " ", x).strip() for x in t.splitlines() if x.strip()]
+
+
+def vocabulary(names=()):
+	words = set(SPECIES)
+	for n in names:
+		for w in re.findall(r"[a-z]{4,}", (n or "").lower()):
+			if ALIAS.get(w, w) not in NOT_WOOD:
+				words.add(ALIAS.get(w, w))
+	return words
+
+
+def _word(w, vocab):
+	w = ALIAS.get(w, w)
+	if w in vocab or w in FIGURE or w in SHADE:
+		return w
+	if len(w) < 5:
+		return None
+	near = [x for x in difflib.get_close_matches(w, vocab, 3, 0.8) if x[0] == w[0]]
+	return near[0] if near else None
+
+
+def woods(text, vocab):
+	"""'Walnut Burl + Mapple + Sheehsam' -> {'walnut burl', 'maple', 'shesham'}. Cut (straight / flower) does not matter;
+	burl and crotch do, and so does red / white oak."""
+	out, shade, prev = [], "", ""
+	for raw in re.findall(r"[a-z]+|[^a-z\s]", (text or "").lower()):
+		if raw in ("dye", "dyed"):
+			out.append("dye")
+			prev = ""
+			continue
+		w = _word(raw, vocab) if raw.isalpha() else None
+		if w in SHADE:
+			shade, prev = w + " ", ""
+		elif w in FIGURE:
+			if prev and out:
+				out[-1] = "{0} {1}".format(out[-1], w)
+			prev = ""
+		elif w:
+			out.append(shade + w)
+			shade, prev = "", w
+		else:
+			shade, prev = "", ""
+	return frozenset(out)
+
+
+def unit_of(uom, qty, lines):
+	"""'sqft' or 'piece'. Older bills sometimes carry the wrong unit: 10.083 No's is sqft; 2 SQFT of 42 x 42 is pieces."""
+	qty = float(qty or 0)
+	whole = abs(qty - round(qty)) < 0.001
+	if (uom or "").upper() != "SQFT":
+		return "piece" if whole else "sqft"
+	area = 0
+	for t in lines:
+		m = _SIZE.search(t)
+		if m:
+			area += float(m.group(1)) * float(m.group(2)) * float(m.group(3) or 1) / 144
+	return "piece" if whole and area > 2 * qty else "sqft"
+
+
+def likeness(want, have):
+	"""1 = the same woods, 0.5 and more = mostly the same, else 0."""
+	if not want or not have:
+		return 0
+	j = len(want & have) / len(want | have)
+	return j if j >= 0.5 else 0
+
+
+def build(rows, customer, wood, vocab, limit=5):
+	"""rows: past bill lines, newest first ({customer, customer_name, date, invoice, project, item, text, qty, uom, rate, net_rate}).
+	-> {own, own_match, same, similar}: this customer's lines; the same woods for others; nearly the same woods for others.
+	Others are listed once each, with their latest rate."""
+	want = woods(wood, vocab)
+	own, own_any, same, similar, seen = [], [], [], [], set()
+	for r in rows:
+		lines = text_lines(r["text"])
+		body = [x for x in lines if not _SIZE.search(x) or woods(x, vocab)]
+		have = woods("\n".join(lines), vocab) or woods(r["item"], vocab)
+		like = likeness(want, have)
+		mine = bool(customer) and r["customer"] == customer
+		if not mine and not like:
+			continue
+		label = next((x for x in body if woods(x, vocab)), "") or (body[0] if body else r["item"])
+		label = _SIZE.split(label)[0].strip(" =-:") or r["item"]
+		sizes = [m.group(0) for m in (_SIZE.search(x) for x in lines) if m]
+		rate, net = float(r["rate"] or 0), float(r.get("net_rate") or 0)
+		out = {"customer_name": r["customer_name"], "date": str(r["date"]), "invoice": r["invoice"], "project": r["project"] or "",
+			"item": r["item"], "wood": label, "sizes": sizes[:3], "more": max(len(sizes) - 3, 0), "qty": float(r["qty"] or 0),
+			"unit": unit_of(r["uom"], r["qty"], lines), "rate": rate, "net_rate": net if 0 < net < rate * 0.99 else 0,
+			"exact": like == 1}
+		if mine:
+			(own if like else own_any).append(out)
+		elif r["customer"] not in seen or like == 1:
+			key = (r["customer"], like == 1)
+			if key in seen:
+				continue
+			seen.update({key, r["customer"]})
+			(same if like == 1 else similar).append(out)
+	names = {x["customer_name"] for x in same[:limit]}
+	similar = [x for x in similar if x["customer_name"] not in names]
+	return {"own": (own or own_any)[:limit], "own_match": bool(own), "same": same[:limit], "similar": similar[:limit]}

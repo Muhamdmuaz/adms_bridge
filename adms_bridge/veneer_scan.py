@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.32): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.33): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -1412,6 +1412,37 @@ def project_form():
 	w = _wood_lists()
 	return {"work": work, "sheets": sheets, "woods": w["items"], "wood_names": w["names"], "waste": _waste_available(),
 		"manager": _is_manager(), "owner": _is_owner(), "sheet_company": SHEET_COMPANY}
+
+
+@frappe.whitelist()
+def rate_history(customer=None, wood=None, kind="work", project=None):
+	"""Past rates for the project form: what submitted bills charged this customer, and others, for the same woods.
+	kind: 'work' (face making / pressing), 'veneer' (veneer sold) or 'waste' (waste veneer sold). Owner / manager only."""
+	from adms_bridge import rate_history as rh
+
+	_check_role()
+	if not _is_manager():
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	rows = frappe.db.sql("""select si.customer, si.customer_name, si.posting_date as date, si.name as invoice, si.project,
+			sii.item_code, sii.item_name as item, sii.description as text, sii.qty, sii.uom, sii.rate, sii.net_rate,
+			i.has_batch_no, i.item_group
+		from `tabSales Invoice Item` sii
+			join `tabSales Invoice` si on si.name = sii.parent
+			left join `tabItem` i on i.name = sii.item_code
+		where si.docstatus = 1 and si.is_return = 0 and sii.rate > 0 and (%s = '' or ifnull(si.project, '') != %s)
+		order by si.posting_date desc, si.creation desc, sii.idx asc""", (project or "", project or ""), as_dict=True)
+
+	def line_kind(r):
+		if r.item_code == WASTE_ITEM:
+			return "waste"
+		if r.has_batch_no or r.item_group == "Raw Material":
+			return "veneer"
+		if (r.item_code or "").startswith("Sheet ") or not r.item_code:
+			return "other"
+		return "work"
+
+	names = frappe.get_all("Item", filters={"has_batch_no": 1, "name": ["not like", "ZZ%"]}, pluck="item_name")
+	return rh.build([r for r in rows if line_kind(r) == kind], customer, wood, rh.vocabulary(names))
 
 
 def _wood_base(name):

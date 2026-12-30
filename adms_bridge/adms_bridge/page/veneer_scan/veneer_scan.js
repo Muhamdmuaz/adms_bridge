@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.32.7"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.33.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -1816,6 +1816,46 @@ class VeneerScan {
 		return (l.wood || "").trim();
 	}
 
+	rate_dialog(i) {
+		// past rates for this line's veneer: this customer first, then other customers; a tap puts the rate in the line
+		const np = this.np, l = np.lines[i], c = np.customer || {};
+		const wood = l.kind === "veneer" && !cint(l.waste) ? (l.item_code ? this.np_wood(l) : "") : (l.wood || "").trim();
+		if (!wood && !c.name) { frappe.msgprint(__("Pehle customer chunein ya lakdi likhein.")); return; }
+		frappe.call({ method: VS_API + "rate_history", freeze: true, args: { customer: c.name || "", wood,
+			kind: l.kind === "work" ? "work" : cint(l.waste) ? "waste" : "veneer", project: np.edit || "" } }).then((r) => {
+			const m = r.message;
+			if (!m) return;
+			const unit = this.np_perpc(l) ? "piece" : "sqft", all = [];
+			const row = (x, who) => {
+				const k = all.push(x) - 1;
+				return `<div style="border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-bottom:6px">
+					<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
+						<span>${who ? `<b>${this.esc(x.customer_name)}</b> &middot; ` : ""}${frappe.datetime.str_to_user(x.date)}</span>
+						<b style="font-size:16px;white-space:nowrap">Rs ${this.np_money(x.rate)}<small> / ${x.unit === "piece" ? __("piece") : "sqft"}</small></b></div>
+					<div>${this.esc(x.wood)}${!who && wood && x.exact ? ` <small style="color:var(--green-600)">✓ ${__("yehi veneer")}</small>` : ""}</div>
+					<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+						<small style="color:var(--text-muted)">${this.esc(x.item)} &middot; ${this.num(x.qty)} ${x.unit === "piece" ? __("piece") : "sqft"}${x.sizes.length
+							? ` &middot; ${x.sizes.map((z) => this.esc(z)).join(", ")}${x.more ? ` +${x.more}` : ""}` : ""}${x.net_rate
+							? `<br>${__("Discount ke baad")}: Rs ${this.np_money(x.net_rate)}` : ""}</small>
+						${x.unit === unit ? `<button class="btn btn-xs btn-default vs-rhuse" data-k="${k}" style="white-space:nowrap">${__("Ye rate lagao")}</button>` : ""}</div></div>`;
+			};
+			const part = (title, rows, who) => rows.length ? `<div style="font-weight:600;margin:10px 0 6px">${title}</div>${rows.map((x) => row(x, who)).join("")}` : "";
+			const own = c.name ? (part(`${this.esc(c.customer_name || c.name)}: ${m.own_match || !wood ? __("pichle rate") : __("ye veneer pehle nahi liya, doosre kaam ke rate")}`, m.own)
+				|| `<div style="color:var(--text-muted)">${__("Is customer ka purana bill nahi mila.")}</div>`) : "";
+			const others = wood ? (part(__("Yehi veneer, doosre customers"), m.same, 1) + part(__("Milta julta veneer"), m.similar, 1)
+				|| `<div style="color:var(--text-muted);margin-top:8px">${__("Doosre customers mein ye veneer nahi mila.")}</div>`)
+				: `<div style="color:var(--text-muted);margin-top:8px">${__("Lakdi likhein to doosre customers ke rate bhi aayenge.")}</div>`;
+			const d = new frappe.ui.Dialog({ title: __("Purane rate"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+			const $h = d.fields_dict.h.$wrapper;
+			$h.html(`<div style="max-height:70vh;overflow-y:auto">${wood ? `<div>🪵 <b>${this.esc(wood)}</b></div>` : ""}${own}${others}</div>`);
+			$h.on("click", ".vs-rhuse", (e) => {
+				d.hide();
+				this.$root.find(`.vs-np-l[data-i="${i}"][data-f="rate"]`).val(all[cint($(e.currentTarget).attr("data-k"))].rate).trigger("input");
+			});
+			d.show();
+		});
+	}
+
 	np_money(v) {
 		return flt(v, 2).toLocaleString("en-US", { maximumFractionDigits: 2 });
 	}
@@ -1836,7 +1876,8 @@ class VeneerScan {
 			${l.locked ? `<div class="vs-muted"><small>🔒 ${__("Deliver / kaam ho chuka: line hat nahi sakti")}</small></div>` : ""}`;
 		const rate = (unit) => `<div class="vs-wrow"><span>${__("Rate")} / ${unit}:</span>
 			<input class="form-control vs-np-l" data-i="${i}" data-f="rate" inputmode="decimal" value="${this.esc(l.rate)}" style="width:100px">
-			<span class="vs-npq" data-i="${i}"></span><b class="vs-npa" data-i="${i}" style="margin-left:auto"></b></div>`;
+			<span class="vs-npq" data-i="${i}"></span><b class="vs-npa" data-i="${i}" style="margin-left:auto"></b></div>
+			${D.manager && (l.kind === "work" || l.kind === "veneer") ? `<button class="btn btn-xs btn-default vs-nprh" data-i="${i}" style="margin-top:4px">📊 ${__("Purane rate dekhein")}</button>` : ""}`;
 		const zin = (z, k, f, ph, w) => `<input class="form-control vs-np-z" data-i="${i}" data-z="${k}" data-f="${f}" inputmode="decimal" placeholder="${ph}" value="${this.esc(z[f])}" style="width:${w || 60}px">`;
 		const sizes = (cs) => cint(l.sqft_mode) ? `<div class="vs-muted"><small>${(l.text || []).slice(1).map((t) => this.esc(t)).join("<br>") || __("Purani line")}</small></div>
 			<div class="vs-wrow"><span class="vs-npzl">SQFT</span>
@@ -2029,6 +2070,7 @@ class VeneerScan {
 			np.lines[cint($(e.currentTarget).attr("data-i"))].sizes.splice(cint($(e.currentTarget).attr("data-z")), 1);
 			this.np_rerender();
 		});
+		this.$root.find(".vs-nprh").on("click", (e) => this.rate_dialog(cint($(e.currentTarget).attr("data-i"))));
 		this.$root.find(".vs-npadd").on("click", (e) => { np.lines.push(this.np_line($(e.currentTarget).attr("data-k"))); this.np_rerender(); });
 		this.$root.find(".vs-npdel").on("click", (e) => {
 			const i = cint($(e.currentTarget).attr("data-i"));
