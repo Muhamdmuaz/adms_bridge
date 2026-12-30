@@ -83,6 +83,17 @@ def unit_of(uom, qty, lines):
 	return "piece" if whole and area > 2 * qty else "sqft"
 
 
+def work_type(item):
+	"""'Face Making + Laser + Presing' -> 'face+laser+pressing'. '' when the bill does not say: older bills carry the name of
+	the piece made (Top Pressing, Round Top) whatever was done to it."""
+	t = (item or "").lower()
+	if "face making" in t:
+		return "+".join(k for k, w in (("face", "face"), ("laser", "laser"), ("pressing", "pres")) if w in t)
+	if t.strip() in ("pressing", "pressing service"):
+		return "pressing"
+	return "laser" if t.startswith("laser") else ""
+
+
 def likeness(want, have):
 	"""1 = the same woods, 0.5 and more = mostly the same, else 0."""
 	if not want or not have:
@@ -91,11 +102,22 @@ def likeness(want, have):
 	return j if j >= 0.5 else 0
 
 
-def build(rows, customer, wood, vocab, limit=5):
+def build(rows, customer, wood, vocab, limit=5, work=None, level=None):
 	"""rows: past bill lines, newest first ({customer, customer_name, date, invoice, project, item, text, qty, uom, rate, net_rate}).
 	-> {own, own_match, same, similar}: this customer's lines; the same woods for others; nearly the same woods for others.
-	Others are listed once each, with their latest rate."""
-	want = woods(wood, vocab)
+	Others are listed once each, with their latest rate. work: only this kind of work, and old lines that do not say theirs
+	(after the ones that do, for others). level: lines of this design level come first."""
+	want, wtype = woods(wood, vocab), work_type(work)
+	rows = [dict(r, wtype=work_type(r["item"])) for r in rows]
+	if wtype:
+		rows = [r for r in rows if r["wtype"] in (wtype, "")]
+	if level:
+		rows.sort(key=lambda r: r.get("level") != level)
+	mine_first = [r for r in rows if customer and r["customer"] == customer]
+	others = [r for r in rows if not (customer and r["customer"] == customer)]
+	if wtype:
+		others.sort(key=lambda r: not r["wtype"])
+	rows = mine_first + others
 	own, own_any, same, similar, seen = [], [], [], [], set()
 	for r in rows:
 		lines = text_lines(r["text"])
@@ -112,7 +134,8 @@ def build(rows, customer, wood, vocab, limit=5):
 		out = {"customer_name": r["customer_name"], "date": str(r["date"]), "invoice": r["invoice"], "project": r["project"] or "",
 			"item": r["item"], "wood": label, "sizes": sizes[:3], "more": max(len(sizes) - 3, 0), "qty": float(r["qty"] or 0),
 			"unit": unit_of(r["uom"], r["qty"], lines), "rate": rate, "net_rate": net if 0 < net < rate * 0.99 else 0,
-			"exact": like == 1}
+			"exact": like == 1, "row": r.get("row_name"), "level": r.get("level") or "", "image": r.get("image") or "",
+			"no_type": bool(work) and not r["wtype"]}
 		if mine:
 			(own if like else own_any).append(out)
 		elif r["customer"] not in seen or like == 1:

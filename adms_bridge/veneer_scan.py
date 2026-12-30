@@ -1415,20 +1415,26 @@ def project_form():
 
 
 @frappe.whitelist()
-def rate_history(customer=None, wood=None, kind="work", project=None):
+def rate_history(customer=None, wood=None, kind="work", project=None, work=None, level=None):
 	"""Past rates for the project form: what submitted bills charged this customer, and others, for the same woods.
-	kind: 'work' (face making / pressing), 'veneer' (veneer sold) or 'waste' (waste veneer sold). Owner / manager only."""
+	kind: 'work' (face making / pressing), 'veneer' (veneer sold) or 'waste' (waste veneer sold). work: the kind of work to
+	compare with ('Face Making + Pressing'; empty = all). level: design level shown first. Owner / manager only."""
 	from adms_bridge import rate_history as rh
 
 	_check_role()
 	if not _is_manager():
 		frappe.throw(_("Not permitted"), frappe.PermissionError)
-	rows = frappe.db.sql("""select si.customer, si.customer_name, si.posting_date as date, si.name as invoice, si.project,
+	design = ", '' as level, '' as image"
+	if frappe.get_meta("Sales Invoice Item").has_field("custom_design_level"):
+		design = """, coalesce(nullif(soi.custom_design_level, ''), sii.custom_design_level) as level,
+			coalesce(nullif(soi.custom_design_image, ''), sii.custom_design_image) as image"""
+	rows = frappe.db.sql("""select sii.name as row_name, si.customer, si.customer_name, si.posting_date as date, si.name as invoice, si.project,
 			sii.item_code, sii.item_name as item, sii.description as text, sii.qty, sii.uom, sii.rate, sii.net_rate,
-			i.has_batch_no, i.item_group
+			i.has_batch_no, i.item_group""" + design + """
 		from `tabSales Invoice Item` sii
 			join `tabSales Invoice` si on si.name = sii.parent
 			left join `tabItem` i on i.name = sii.item_code
+			left join `tabSales Order Item` soi on soi.name = sii.so_detail
 		where si.docstatus = 1 and si.is_return = 0 and sii.rate > 0 and (%s = '' or ifnull(si.project, '') != %s)
 		order by si.posting_date desc, si.creation desc, sii.idx asc""", (project or "", project or ""), as_dict=True)
 
@@ -1442,7 +1448,8 @@ def rate_history(customer=None, wood=None, kind="work", project=None):
 		return "work"
 
 	names = frappe.get_all("Item", filters={"has_batch_no": 1, "name": ["not like", "ZZ%"]}, pluck="item_name")
-	return rh.build([r for r in rows if line_kind(r) == kind], customer, wood, rh.vocabulary(names))
+	return rh.build([r for r in rows if line_kind(r) == kind], customer, wood, rh.vocabulary(names),
+		work=work if kind == "work" else None, level=level)
 
 
 def _wood_base(name):
@@ -1609,6 +1616,9 @@ def _project_rows(d, delivery, old_rows=None):
 				uom, cf = frappe.get_cached_value("Item", item, "stock_uom"), 1  # back from per piece to per sqft
 		row = {"item_code": item, "qty": qty, "uom": uom, "conversion_factor": cf, "rate": rate, "price_list_rate": rate,
 			"discount_percentage": 0, "description": desc, "warehouse": wh, "delivery_date": delivery, "so_item": ln.so_item or None}
+		if kind == "work":
+			row["design"] = {"level": ln.design_level if ln.design_level in DESIGN_LEVELS else "", "new": ln.design_new or None,
+				"clear": cint(ln.design_clear)}
 		if item == WASTE_ITEM:
 			row["item_name"] = wood  # the bill shows the wood only, never that it is waste
 		if frappe.db.exists("Cost Center", VENEER_CC):
@@ -1624,6 +1634,40 @@ def _project_rows(d, delivery, old_rows=None):
 	if discount < 0 or discount >= total:
 		frappe.throw(_("Discount 0 se zyada aur total ({0}) se kam hona chahiye.").format(frappe.format(total)))
 	return items, total, discount
+
+
+DESIGN_LEVELS = ("Asaan", "Darmiyana", "Mushkil")
+
+
+def _set_design(doctype, row, parent_doctype, parent, design):
+	"""Write a line's design level and picture. design = {level, new (data URL), clear}."""
+	if not frappe.get_meta(doctype).has_field("custom_design_level"):
+		return
+	val = {"custom_design_level": design.get("level") or ""}
+	if design.get("new"):
+		if not str(design["new"]).startswith("data:image/"):
+			frappe.throw(_("Design ki sirf tasveer lagti hai."))
+		val["custom_design_image"] = _save_picture(design["new"], None, parent_doctype, parent)
+	elif design.get("clear"):
+		val["custom_design_image"] = ""
+	frappe.db.set_value(doctype, row, val, update_modified=False)
+
+
+@frappe.whitelist()
+def set_design(row, level=None, image=None):
+	"""Design level / picture for an old bill line, from the past-rates list. Kept on its Sales Order line when it has one."""
+	_check_role()
+	if not _is_manager():
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	it = frappe.db.get_value("Sales Invoice Item", row, ["name", "parent", "so_detail", "sales_order"], as_dict=True)
+	if not it:
+		frappe.throw(_("Ye line nahi mili."))
+	design = {"level": level if level in DESIGN_LEVELS else "", "new": image or None}
+	if it.so_detail and frappe.db.exists("Sales Order Item", it.so_detail):
+		_set_design("Sales Order Item", it.so_detail, "Sales Order", it.sales_order, design)
+	else:
+		_set_design("Sales Invoice Item", it.name, "Sales Invoice", it.parent, design)
+	return 1
 
 
 def _project_bill(so, project, terms, discount, posting_date=None, amended_from=None, links=None):
@@ -1689,8 +1733,10 @@ def create_project(data):
 		"project": proj.name, "order_type": "Sales", "ignore_pricing_rule": 1, "terms": terms})
 	if so.meta.has_field("cost_center") and frappe.db.exists("Cost Center", VENEER_CC):
 		so.cost_center = VENEER_CC
+	designs = []
 	for r in items:
 		r.pop("so_item", None)
+		designs.append(r.pop("design", None))
 		so.append("items", r)
 	if discount:
 		so.apply_discount_on = "Grand Total"
@@ -1698,6 +1744,9 @@ def create_project(data):
 	so.flags.ignore_permissions = True
 	so.insert()
 	so.submit()
+	for row, design in zip(so.items, designs):
+		if design:
+			_set_design("Sales Order Item", row.name, "Sales Order", so.name, design)
 
 	si = _project_bill(so, proj.name, terms, discount)
 	submitted = si.docstatus
@@ -1785,7 +1834,8 @@ def project_edit_data(project):
 		m = re.fullmatch(r"Sheet (\d+(?:\.\d+)?)mm", it.item_code or "")
 		if frappe.get_cached_value("Item", it.item_code, "default_bom") and frappe.get_cached_value("Item", it.item_code, "stock_uom") == "SQFT":
 			sizes, cs, ok = _parse_sizes(txt[1:])
-			ln.update(kind="work", item_code=it.item_code, wood=txt[0] if txt else "", customer_sheet=cs)
+			ln.update(kind="work", item_code=it.item_code, wood=txt[0] if txt else "", customer_sheet=cs,
+				design_level=it.get("custom_design_level") or "", design_pic=it.get("custom_design_image") or "")
 			if it.uom == PIECE_UOM:
 				# per piece: the sizes are only the line's text, the bill qty is the pieces / sets
 				ln.update(per_piece=1, pqty=flt(it.qty, 3))
@@ -1890,6 +1940,11 @@ def update_project(project, data):
 	so.flags.ignore_permissions = True
 	so.calculate_taxes_and_totals()
 	so.save()
+	by_row = {r["so_item"]: r for r in items if r["so_item"]}
+	for row in so.items:
+		r = by_row.get(row.name) or want.get(row.description)
+		if r and r.get("design"):
+			_set_design("Sales Order Item", row.name, "Sales Order", so.name, r["design"])
 	# a draft Work Order follows its line's new qty
 	for r in items:
 		o = old_rows.get(r["so_item"]) if r["so_item"] else None

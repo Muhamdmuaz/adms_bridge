@@ -44,3 +44,16 @@ def test_customer_first_and_others_once():
 	assert [x["customer_name"] for x in r["similar"]] == ["A"]
 	r = rh.build(rows, "C", "Walnut Burl", V)
 	assert r["own"][0]["rate"] == 500 and not r["own_match"]
+
+
+def test_kind_of_work_and_design_level():
+	assert rh.work_type("Face Making + Laser + Presing") == "face+laser+pressing"
+	assert rh.work_type("Face Making") == "face" and rh.work_type("Pressing Service") == "pressing" and rh.work_type("Top Pressing") == ""
+	w = "Walnut Burl + Maple"
+	rows = [dict(row("A", w, 700), item="Round Top"), dict(row("B", w, 600), item="Face Making"),
+		dict(row("C", w, 900), item="Face Making + Pressing", level="Asaan"), dict(row("D", w, 1300), item="Face Making + Pressing", level="Mushkil"),
+		dict(row("Fazi", w, 1000), item="Face Making + Laser + Pressing")]
+	r = rh.build(rows, "Fazi", w, V, work="Face Making + Pressing", level="Mushkil")
+	assert [x["customer_name"] for x in r["same"]] == ["D", "C", "A"] and r["same"][2]["no_type"]  # face only: left out
+	assert r["own"] == []
+	assert len(rh.build(rows, "Fazi", w, V)["same"]) == 4

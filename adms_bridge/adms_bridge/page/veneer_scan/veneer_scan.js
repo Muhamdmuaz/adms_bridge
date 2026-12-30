@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.33.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.34.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -1816,44 +1816,89 @@ class VeneerScan {
 		return (l.wood || "").trim();
 	}
 
+	design_levels() {
+		return [["Asaan", __("Asaan"), "var(--green-600)"], ["Darmiyana", __("Darmiyana"), "var(--orange-600)"], ["Mushkil", __("Mushkil"), "var(--red-600)"]];
+	}
+
+	np_design_html(l, i) {
+		// how hard the design is + its picture: only for staff, to rate later work; never on the customer's bill
+		const pic = l.design_new || (l.design_clear ? "" : l.design_pic);
+		return `<div class="vs-wrow" style="flex-wrap:wrap"><span class="vs-npzl">${__("Design")}</span>
+				${this.design_levels().map(([v, t]) => `<button class="btn btn-xs ${l.design_level === v ? "btn-primary" : "btn-default"} vs-npdl" data-i="${i}" data-v="${v}">${t}</button>`).join("")}
+				<label class="btn btn-xs btn-default" style="margin:0">📷 ${pic ? __("Tasveer badlein") : __("Design ki tasveer")}<input type="file" accept="image/*" class="vs-npdp" data-i="${i}" style="display:none"></label></div>
+			${pic ? `<div style="margin-top:6px;display:flex;gap:8px;align-items:flex-start"><img src="${this.esc(pic)}" style="max-width:140px;max-height:110px;border-radius:6px">
+				<button class="btn btn-xs btn-default vs-npdx" data-i="${i}">&times;</button></div>` : ""}`;
+	}
+
+	design_edit(x, done) {
+		// an old bill line: write its design level / add its picture
+		const d = new frappe.ui.Dialog({ title: __("Design: {0}", [this.esc(x.customer_name)]), fields: [{ fieldtype: "HTML", fieldname: "h" }],
+			primary_action_label: __("Save"), primary_action: async () => {
+				const file = ($h.find("input[type=file]")[0].files || [])[0];
+				const image = file ? await this.shrink(file) : null;
+				frappe.call({ method: VS_API + "set_design", args: { row: x.row, level, image }, freeze: true }).then((r) => { if (r.message) { d.hide(); done(); } });
+			} });
+		const $h = d.fields_dict.h.$wrapper;
+		let level = x.level || "";
+		const draw = () => $h.find(".vs-dl").html(this.design_levels().map(([v, t]) => `<button class="btn btn-sm ${level === v ? "btn-primary" : "btn-default"}" data-v="${v}">${t}</button>`).join(" "));
+		$h.html(`<div>${this.esc(x.wood)} &middot; ${frappe.datetime.str_to_user(x.date)}</div><div class="vs-dl" style="margin:10px 0"></div>
+			<label>📷 ${__("Design ki tasveer")}</label><input type="file" accept="image/*" class="form-control">`);
+		draw();
+		$h.on("click", ".vs-dl button", (e) => { const v = $(e.currentTarget).attr("data-v"); level = level === v ? "" : v; draw(); });
+		d.show();
+	}
+
 	rate_dialog(i) {
-		// past rates for this line's veneer: this customer first, then other customers; a tap puts the rate in the line
-		const np = this.np, l = np.lines[i], c = np.customer || {};
+		// past rates for this line's veneer and kind of work: this customer first, then others; a tap puts the rate in the line
+		const np = this.np, l = np.lines[i], c = np.customer || {}, is_work = l.kind === "work";
 		const wood = l.kind === "veneer" && !cint(l.waste) ? (l.item_code ? this.np_wood(l) : "") : (l.wood || "").trim();
 		if (!wood && !c.name) { frappe.msgprint(__("Pehle customer chunein ya lakdi likhein.")); return; }
-		frappe.call({ method: VS_API + "rate_history", freeze: true, args: { customer: c.name || "", wood,
-			kind: l.kind === "work" ? "work" : cint(l.waste) ? "waste" : "veneer", project: np.edit || "" } }).then((r) => {
+		const unit = this.np_perpc(l) ? "piece" : "sqft";
+		const works = ["Face Making + Laser + Pressing", "Face Making + Pressing", "Face Making"];
+		if (is_work && !works.includes(l.item_code)) works.unshift(l.item_code);
+		let work = is_work ? l.item_code : "", all = [];
+		const d = new frappe.ui.Dialog({ title: __("Purane rate"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+		const $h = d.fields_dict.h.$wrapper, muted = "color:var(--text-muted)";
+		const row = (x, who) => {
+			const k = all.push(x) - 1, lv = this.design_levels().find((v) => v[0] === x.level);
+			return `<div style="border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-bottom:6px">
+				<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
+					<span>${who ? `<b>${this.esc(x.customer_name)}</b> &middot; ` : ""}${frappe.datetime.str_to_user(x.date)}</span>
+					<b style="font-size:16px;white-space:nowrap">Rs ${this.np_money(x.rate)}<small> / ${x.unit === "piece" ? __("piece") : "sqft"}</small></b></div>
+				<div>${this.esc(x.wood)}${!who && wood && x.exact ? ` <small style="color:var(--green-600)">✓ ${__("yehi veneer")}</small>` : ""}</div>
+				<small style="${muted}">${this.esc(x.item)}${x.no_type ? ` (${__("kaam ki qisam likhi nahi")})` : ""} &middot; ${this.num(x.qty)} ${x.unit === "piece" ? __("piece") : "sqft"}${x.sizes.length
+					? ` &middot; ${x.sizes.map((z) => this.esc(z)).join(", ")}${x.more ? ` +${x.more}` : ""}` : ""}${x.net_rate
+					? `<br>${__("Discount ke baad")}: Rs ${this.np_money(x.net_rate)}` : ""}</small>
+				${x.image ? `<div><img class="vs-rhimg" src="${this.esc(x.image)}" style="height:90px;max-width:100%;border-radius:6px;margin-top:6px;cursor:zoom-in"></div>` : ""}
+				<div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+					${lv ? `<b style="color:${lv[2]}">${lv[1]}</b>` : ""}
+					<button class="btn btn-xs btn-default vs-rhdes" data-k="${k}">✎ ${x.level || x.image ? __("Design") : __("Design likhein")}</button>
+					${x.unit === unit ? `<button class="btn btn-xs btn-default vs-rhuse" data-k="${k}" style="margin-left:auto">${__("Ye rate lagao")}</button>` : ""}</div></div>`;
+		};
+		const part = (title, rows, who) => rows.length ? `<div style="font-weight:600;margin:10px 0 6px">${title}</div>${rows.map((x) => row(x, who)).join("")}` : "";
+		const load = () => frappe.call({ method: VS_API + "rate_history", freeze: true, args: { customer: c.name || "", wood,
+			kind: is_work ? "work" : cint(l.waste) ? "waste" : "veneer", project: np.edit || "", work, level: l.design_level || "" } }).then((r) => {
 			const m = r.message;
 			if (!m) return;
-			const unit = this.np_perpc(l) ? "piece" : "sqft", all = [];
-			const row = (x, who) => {
-				const k = all.push(x) - 1;
-				return `<div style="border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-bottom:6px">
-					<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline">
-						<span>${who ? `<b>${this.esc(x.customer_name)}</b> &middot; ` : ""}${frappe.datetime.str_to_user(x.date)}</span>
-						<b style="font-size:16px;white-space:nowrap">Rs ${this.np_money(x.rate)}<small> / ${x.unit === "piece" ? __("piece") : "sqft"}</small></b></div>
-					<div>${this.esc(x.wood)}${!who && wood && x.exact ? ` <small style="color:var(--green-600)">✓ ${__("yehi veneer")}</small>` : ""}</div>
-					<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
-						<small style="color:var(--text-muted)">${this.esc(x.item)} &middot; ${this.num(x.qty)} ${x.unit === "piece" ? __("piece") : "sqft"}${x.sizes.length
-							? ` &middot; ${x.sizes.map((z) => this.esc(z)).join(", ")}${x.more ? ` +${x.more}` : ""}` : ""}${x.net_rate
-							? `<br>${__("Discount ke baad")}: Rs ${this.np_money(x.net_rate)}` : ""}</small>
-						${x.unit === unit ? `<button class="btn btn-xs btn-default vs-rhuse" data-k="${k}" style="white-space:nowrap">${__("Ye rate lagao")}</button>` : ""}</div></div>`;
-			};
-			const part = (title, rows, who) => rows.length ? `<div style="font-weight:600;margin:10px 0 6px">${title}</div>${rows.map((x) => row(x, who)).join("")}` : "";
+			all = [];
 			const own = c.name ? (part(`${this.esc(c.customer_name || c.name)}: ${m.own_match || !wood ? __("pichle rate") : __("ye veneer pehle nahi liya, doosre kaam ke rate")}`, m.own)
-				|| `<div style="color:var(--text-muted)">${__("Is customer ka purana bill nahi mila.")}</div>`) : "";
+				|| `<div style="${muted};margin-top:8px">${__("Is customer ka aisa purana kaam nahi mila.")}</div>`) : "";
 			const others = wood ? (part(__("Yehi veneer, doosre customers"), m.same, 1) + part(__("Milta julta veneer"), m.similar, 1)
-				|| `<div style="color:var(--text-muted);margin-top:8px">${__("Doosre customers mein ye veneer nahi mila.")}</div>`)
-				: `<div style="color:var(--text-muted);margin-top:8px">${__("Lakdi likhein to doosre customers ke rate bhi aayenge.")}</div>`;
-			const d = new frappe.ui.Dialog({ title: __("Purane rate"), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
-			const $h = d.fields_dict.h.$wrapper;
-			$h.html(`<div style="max-height:70vh;overflow-y:auto">${wood ? `<div>🪵 <b>${this.esc(wood)}</b></div>` : ""}${own}${others}</div>`);
-			$h.on("click", ".vs-rhuse", (e) => {
-				d.hide();
-				this.$root.find(`.vs-np-l[data-i="${i}"][data-f="rate"]`).val(all[cint($(e.currentTarget).attr("data-k"))].rate).trigger("input");
-			});
+				|| `<div style="${muted};margin-top:8px">${__("Doosre customers mein ye veneer nahi mila.")}</div>`)
+				: `<div style="${muted};margin-top:8px">${__("Lakdi likhein to doosre customers ke rate bhi aayenge.")}</div>`;
+			const chips = is_work ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0">${works.concat("").map((w) =>
+				`<button class="btn btn-xs ${w === work ? "btn-primary" : "btn-default"} vs-rhw" data-w="${this.esc(w)}">${w ? this.esc(w.replace("Face Making", "Face")) : __("Sab")}</button>`).join("")}</div>` : "";
+			$h.html(`<div style="max-height:70vh;overflow-y:auto">${wood ? `<div>🪵 <b>${this.esc(wood)}</b>${l.design_level ? ` &middot; ${__(l.design_level)}` : ""}</div>` : ""}${chips}${own}${others}</div>`);
 			d.show();
 		});
+		$h.on("click", ".vs-rhw", (e) => { work = $(e.currentTarget).attr("data-w"); load(); });
+		$h.on("click", ".vs-rhimg", (e) => { const s = e.currentTarget.style; s.height = s.height === "auto" ? "90px" : "auto"; });
+		$h.on("click", ".vs-rhdes", (e) => this.design_edit(all[cint($(e.currentTarget).attr("data-k"))], load));
+		$h.on("click", ".vs-rhuse", (e) => {
+			d.hide();
+			this.$root.find(`.vs-np-l[data-i="${i}"][data-f="rate"]`).val(all[cint($(e.currentTarget).attr("data-k"))].rate).trigger("input");
+		});
+		load();
 	}
 
 	np_money(v) {
@@ -1934,6 +1979,7 @@ class VeneerScan {
 			${cint(l.per_piece) ? `<div class="vs-wrow"><span class="vs-npzl">${__("Bill par kitne piece / set")}</span>
 				<input class="form-control vs-np-l vs-nppq" data-i="${i}" data-f="pqty" inputmode="decimal" value="${this.esc(l.pqty || "")}" placeholder="${this.num(this.np_pcs(l))}" style="width:80px"></div>
 				<div class="vs-muted"><small>${__("Khali chhorein to sizes ke saare piece gine jayenge. Bill par sizes bina sqft ke aayenge.")}</small></div>` : ""}
+			${this.np_design_html(l, i)}
 			${rate(cint(l.per_piece) ? __("piece") : "sqft")}</div>`;
 	}
 
@@ -2068,6 +2114,20 @@ class VeneerScan {
 		});
 		this.$root.find(".vs-npzdel").on("click", (e) => {
 			np.lines[cint($(e.currentTarget).attr("data-i"))].sizes.splice(cint($(e.currentTarget).attr("data-z")), 1);
+			this.np_rerender();
+		});
+		this.$root.find(".vs-npdl").on("click", (e) => {
+			const l = np.lines[cint($(e.currentTarget).attr("data-i"))], v = $(e.currentTarget).attr("data-v");
+			l.design_level = l.design_level === v ? "" : v;
+			this.np_rerender();
+		});
+		this.$root.find(".vs-npdp").on("change", (e) => {
+			const l = np.lines[cint($(e.currentTarget).attr("data-i"))], file = (e.currentTarget.files || [])[0];
+			if (file) this.shrink(file).then((img) => { if (img) { l.design_new = img; l.design_clear = 0; this.np_rerender(); } });
+		});
+		this.$root.find(".vs-npdx").on("click", (e) => {
+			const l = np.lines[cint($(e.currentTarget).attr("data-i"))];
+			if (l.design_new) l.design_new = ""; else l.design_clear = 1;
 			this.np_rerender();
 		});
 		this.$root.find(".vs-nprh").on("click", (e) => this.rate_dialog(cint($(e.currentTarget).attr("data-i"))));
