@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.33): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.35): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -391,7 +391,7 @@ def _project_card(p, owner, detail=True):
 			bundles = []
 			for w in wos:
 				bundles += frappe.get_all("Work Order Bundle", filters={"parent": w.name, "parenttype": "Work Order"},
-					fields=["item_code", "bundle_id", "bundle_no", "pieces", "sqft"], order_by="idx asc")
+					fields=["name", "item_code", "bundle_id", "bundle_no", "size", "pieces", "sqft"], order_by="idx asc")
 			produced = sum(flt(w.produced_qty) for w in wos if w.docstatus == 1)
 			delivered = flt(it.delivered_qty)
 			text = _lines_text(it.description)
@@ -464,6 +464,7 @@ def _project_card(p, owner, detail=True):
 	if owner:
 		# the customer's loose money (an advance or extra payment not tied to any project / bill): can be joined here
 		card["credit"] = _customer_credit(sos[0].customer)["free"] if p.status != "Completed" else 0
+	card["can_undo"] = owner and (p.status == "Completed" or some_delivered or any(w["docstatus"] == 1 for l in lines for w in l["work_orders"]))
 	if detail:
 		card["lines"] = lines
 	return card
@@ -2227,6 +2228,208 @@ def force_complete_project(project):
 		doc.save()
 		doc.add_comment("Info", _("Owner ne project khatam kiya (zabardasti).") + (" " + _("Us waqt baqi tha:") + "<br>" + "<br>".join(problems) if problems else ""))
 	return {"doctype": "Project", "name": doc.name, "status": doc.status, "problems": problems}
+
+
+# ---------------------------------------------------------------- open a delivered / finished job again (owner), correct its material
+
+def _undo_docs(project):
+	"""Submitted Delivery Notes of the project (newest first) and its submitted Work Orders."""
+	sos = frappe.get_all("Sales Order", filters={"project": project, "docstatus": 1}, pluck="name")
+	names = frappe.get_all("Delivery Note Item", filters={"against_sales_order": ["in", sos or [""]], "docstatus": 1}, pluck="parent", distinct=True)
+	dns = frappe.get_all("Delivery Note", filters={"name": ["in", names or [""]], "docstatus": 1, "is_return": 0},
+		fields=["name", "posting_date"], order_by="posting_date desc, creation desc")
+	for d in dns:
+		d.lines = frappe.get_all("Delivery Note Item", filters={"parent": d.name}, fields=["so_detail", "item_code", "description", "qty", "uom"],
+			order_by="idx asc")
+	wos = frappe.get_all("Work Order", filters={"sales_order": ["in", sos or [""]], "docstatus": 1},
+		fields=["name", "sales_order_item", "production_item", "qty", "stock_uom"], order_by="creation asc")
+	return dns, wos
+
+
+def _job_waste(work_order):
+	"""Waste put back in stock when this job was finished: (sqft, note)."""
+	r = frappe.db.sql("""select sum(d.transfer_qty), max(d.description) from `tabStock Entry Detail` d join `tabStock Entry` s on s.name = d.parent
+		where s.work_order = %s and s.docstatus = 1 and s.purpose = 'Manufacture' and d.item_code = %s and ifnull(d.t_warehouse, '') != ''""",
+		(work_order, WASTE_ITEM))
+	return (flt(r[0][0], 3), strip_html(r[0][1] or "")) if r and r[0][0] else (0, "")
+
+
+@frappe.whitelist()
+def undo_info(project):
+	"""Owner: what can be opened again on a project - its deliveries, and its finished jobs with the veneer on them."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Delivery ya kaam wapis sirf owner khol sakta hai."), frappe.PermissionError)
+	dns, wos = _undo_docs(project)
+	jobs = []
+	for w in wos:
+		rows = frappe.get_all("Work Order Bundle", filters={"parent": w.name, "parenttype": "Work Order"},
+			fields=["item_code", "bundle_id", "bundle_no", "pieces", "sqft"], order_by="idx asc")
+		txt = _lines_text(frappe.db.get_value("Sales Order Item", w.sales_order_item, "description")) if w.sales_order_item else []
+		jobs.append({"work_order": w.name, "text": txt[0] if txt else w.production_item, "item": w.production_item, "bundles": rows,
+			"waste": _job_waste(w.name)[0], "can": bool(rows and w.sales_order_item),
+			"delivery": [d.name for d in dns if any(x.so_detail == w.sales_order_item for x in d.lines)]})
+	return {"status": frappe.db.get_value("Project", project, "status"), "jobs": jobs,
+		"deliveries": [{"name": d.name, "date": str(d.posting_date), "lines": [(_lines_text(x.description) or [x.item_code])[0] for x in d.lines]}
+			for d in dns]}
+
+
+def _undo_delivery(name):
+	"""Cancel a Delivery Note: its things come back to stock. Veneer that was scanned for the customer goes on a new
+	draft Delivery Note, so it stays reserved for the project and need not be scanned again."""
+	dn = frappe.get_doc("Delivery Note", name)
+	if frappe.db.exists("Delivery Note", {"return_against": name, "docstatus": 1}):
+		frappe.throw(_("{0} ka maal wapis (return) ho chuka hai; isay yahan se nahi khol sakte.").format(name))
+	bill = frappe.get_all("Sales Invoice Item", filters={"delivery_note": name, "docstatus": 1}, pluck="parent", limit=1)
+	if bill:
+		frappe.throw(_("Bill {0} isi delivery {1} se bana hai. Pehle bill cancel karein.").format(bill[0], name))
+	dn.flags.ignore_permissions = True
+	dn.cancel()
+	keep = [d for d in dn.items if d.batch_no and _veneer_kind(d.item_code) == "bundle"]
+	if not keep:
+		return None
+	new = frappe.copy_doc(dn)
+	new.amended_from = dn.name
+	ids = {(d.batch_no, d.so_detail) for d in keep}
+	new.set("items", [d for d in new.items if (d.batch_no, d.so_detail) in ids])
+	for d in new.items:
+		d.serial_and_batch_bundle = None
+		d.use_serial_batch_fields = 1
+	new.flags.ignore_permissions = True
+	new.insert()
+	return new.name
+
+
+def _undo_job(name):
+	"""Cancel a finished job: its stock entries (newest first), then the Work Order. A new draft Work Order for the same
+	line takes the same material, ready to be corrected."""
+	from erpnext.selling.doctype.sales_order.sales_order import get_work_order_items, make_work_orders
+
+	old = frappe.get_doc("Work Order", name)
+	rows = [b.as_dict() for b in old.get("custom_bundles") or []]
+	if not rows or not old.sales_order_item:
+		frappe.throw(_("{0} purane tareeqe ka Work Order hai (bundles scan nahi hue); isay yahan se nahi khol sakte.").format(name))
+	if frappe.db.exists("Work Order", {"sales_order_item": old.sales_order_item, "docstatus": 0}):
+		frappe.throw(_("Is line ka ek draft Work Order pehle se hai. Pehle usay mukammal karein ya hatayein."))
+	extra = [r.as_dict() for r in old.required_items if r.item_code != old.production_item and r.item_code != WASTE_ITEM
+		and not frappe.get_cached_value("Item", r.item_code, "has_batch_no")]
+	waste = _job_waste(name)
+	for se in frappe.get_all("Stock Entry", filters={"work_order": name, "docstatus": 1}, pluck="name",
+			order_by="posting_date desc, posting_time desc, creation desc"):
+		doc = frappe.get_doc("Stock Entry", se)
+		doc.flags.ignore_permissions = True
+		doc.cancel()
+	old.reload()
+	old.flags.ignore_permissions = True
+	old.cancel()
+	so = frappe.get_doc("Sales Order", old.sales_order)
+	if so.status in ("Closed", "Completed", "On Hold"):
+		frappe.throw(_("Sales Order {0} {1} hai; pehle usay ERP mein kholein.").format(so.name, so.status))
+	items = [i for i in get_work_order_items(so.name) if i.get("sales_order_item") == old.sales_order_item]
+	if not items:
+		frappe.throw(_("{0} ki jagah naya Work Order nahi ban saka.").format(name))
+	wo = frappe.get_doc("Work Order", make_work_orders(json.dumps({"items": items}), so.name, so.company, so.project)[0])
+	wo.set("custom_bundles", [])
+	for b in rows:
+		wo.append("custom_bundles", {k: b.get(k) for k in ("item_code", "bundle_id", "bundle_no", "size", "pieces", "sqft", "warehouse")})
+	_set_required(wo)
+	for r in extra:
+		row = next((x for x in wo.required_items if x.item_code == r.item_code), None)
+		if row:
+			row.required_qty = r.required_qty
+		else:
+			wo.append("required_items", {k: r.get(k) for k in ("item_code", "item_name", "description", "stock_uom", "required_qty",
+				"source_warehouse", "include_item_in_manufacturing")})
+	wo.save()
+	return {"old": name, "new": wo.name, "waste": waste[0], "waste_note": waste[1]}
+
+
+@frappe.whitelist()
+def reopen_project(project, jobs=None):
+	"""Owner: take a delivery back, and open finished jobs again. jobs = Work Orders to open: their deliveries come back
+	too. Without jobs only the project's deliveries come back. Bills and payments are not touched. All or nothing."""
+	_check_role()
+	if not _is_owner():
+		frappe.throw(_("Delivery ya kaam wapis sirf owner khol sakta hai."), frappe.PermissionError)
+	want = set(json.loads(jobs) if isinstance(jobs, str) else (jobs or []))
+	dns, wos = _undo_docs(project)
+	picked = [w for w in wos if w.name in want]
+	if len(picked) != len(want):
+		frappe.throw(_("Kaam ki list badal chuki hai; page dobara kholein."))
+	so_items = {w.sales_order_item for w in picked}
+	back = [d.name for d in dns if not want or any(x.so_detail in so_items for x in d.lines)]
+	p = frappe.get_doc("Project", project)
+	was = p.status
+	if not back and not picked and was == "Open":
+		frappe.throw(_("Is project mein wapis kholne ko kuch nahi."))
+	if was != "Open":
+		p.status = "Open"
+		p.flags.ignore_permissions = True
+		p.save()
+	from erpnext.stock.stock_ledger import NegativeStockError
+
+	try:
+		drafts = [x for x in [_undo_delivery(n) for n in back] if x]
+		opened = [_undo_job(w.name) for w in picked]
+	except NegativeStockError as e:
+		frappe.clear_messages()
+		frappe.throw(_("Wapis nahi khul sakta: is kaam se nikla maal (jaise waste) aage istemal ho chuka hai, stock minus mein chala jayega.")
+			+ "<br>" + str(e), title=_("Stock kam hai"))
+	p.add_comment("Info", "{0} {1}<br>{2}<br>{3}".format(SCAN_TAG, _("Project wapis khola gaya."),
+		_("Delivery cancel") + ": " + (", ".join(back) or "-"),
+		"<br>".join("{0} -> {1}{2}".format(x["old"], x["new"], " | " + frappe.utils.escape_html(x["waste_note"]) if x["waste"] else "") for x in opened)))
+	return {"project": project, "deliveries": back, "drafts": drafts, "jobs": opened, "was": was}
+
+
+@frappe.whitelist()
+def edit_job_material(work_order, rows):
+	"""Correct the material of a draft Work Order: rows = {bundle row name: pieces}, 0 takes the row off. For a waste row
+	the number is its sqft. Pieces can only go down here - more is added by scanning, which checks the stock."""
+	_check_role()
+	rows = json.loads(rows) if isinstance(rows, str) else (rows or {})
+	wo = frappe.get_doc("Work Order", work_order)
+	if wo.docstatus != 0:
+		frappe.throw(_("Ye kaam mukammal ho chuka hai. Pehle owner 'Wapis kholein' se isay khole."))
+	if set(rows) - {b.name for b in wo.custom_bundles}:
+		frappe.throw(_("Maal ki list badal chuki hai; page dobara kholein."))
+	keep, log = [], []
+	for b in wo.custom_bundles:
+		if b.name not in rows:
+			keep.append(b)
+			continue
+		new, waste = flt(rows[b.name], 3), not b.bundle_id
+		old = flt(b.sqft if waste else b.pieces)
+		label = "{0} {1}".format(b.item_code, "" if waste else "#" + str(b.bundle_no or b.bundle_id))
+		if new < 0 or new > old + 0.0005:
+			frappe.throw(_("{0}: yahan sirf kam kar sakte hain (abhi {1:g}). Zyada karna ho to 'Maal add (scan)' se dalein.").format(label, old))
+		if abs(new - old) <= 0.0005:
+			keep.append(b)
+			continue
+		log.append("{0}: {1:g} -> {2:g}".format(label, old, new))
+		if new == 0:
+			continue
+		if waste:
+			b.sqft = new
+		else:
+			if "strips" in (b.size or ""):
+				frappe.throw(_("{0}: is mein strips kati hui hain. Isay hata kar dobara scan karein.").format(label))
+			b.sqft = flt(flt(b.sqft) * new / old, 3)
+			b.pieces = new
+		keep.append(b)
+	if not log:
+		return {"work_order": wo.name, "changed": 0}
+	if not keep:
+		# nothing left on it: the next scan makes a fresh Work Order
+		frappe.delete_doc("Work Order", wo.name, ignore_permissions=True)
+		return {"work_order": None, "changed": len(log)}
+	had = {b.item_code for b in wo.custom_bundles}
+	wo.set("custom_bundles", keep)
+	left = {b.item_code for b in keep}
+	wo.set("required_items", [r for r in wo.required_items if r.item_code not in had - left])
+	_set_required(wo)
+	wo.save()
+	wo.add_comment("Info", "{0} {1}: {2}".format(SCAN_TAG, _("Maal theek kiya"), "; ".join(log)))
+	return {"work_order": wo.name, "changed": len(log)}
 
 
 @frappe.whitelist()

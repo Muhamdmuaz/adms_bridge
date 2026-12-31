@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.34.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.35.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -184,7 +184,9 @@ class VeneerScan {
 					${used ? `<div class="vs-line-used">${__("Ab tak dala")}:<br>${used}</div>` : ""}
 					${vinfo}
 					<div class="vs-btns">${can ? `<button class="btn btn-primary btn-sm vs-pick-line" data-p="${i}" data-l="${j}">${__("Maal add (scan)")}</button>` : ""}
-						${done_btn}${vbtn}</div>
+						${done_btn}${vbtn}
+						${p.status !== "Completed" && (l.work_orders || []).some((w) => w.docstatus === 0) && (l.bundles || []).length
+							? `<button class="btn btn-default btn-sm vs-matfix" data-p="${i}" data-l="${j}">✏️ ${__("Maal theek karein")}</button>` : ""}</div>
 					${!can && !done_btn && !vb && !vw ? `<div class="vs-muted">${locked ? (l.work_done ? __("Kaam mukammal") : __("Work Order submit ho chuka")) : (l.can_scan ? "" : __("Is line ka Work Order nahi banta (sheet / saman)"))}</div>` : ""}
 				</div>`;
 			}).join("");
@@ -233,7 +235,8 @@ class VeneerScan {
 					${allbtn}
 					${lines}
 				</div>
-				${dbtn || bbtn || cbtn || pbtn || ebtn ? `<div class="vs-pc-foot vs-btns">${pbtn} ${dbtn} ${bbtn} ${cbtn} ${ebtn}</div>` : ""}
+				${dbtn || bbtn || cbtn || pbtn || ebtn || p.can_undo ? `<div class="vs-pc-foot vs-btns">${pbtn} ${dbtn} ${bbtn} ${cbtn} ${ebtn}
+					${p.can_undo ? `<button class="btn btn-default btn-sm vs-undo" data-p="${i}">↩️ ${__("Wapis kholein")}</button>` : ""}</div>` : ""}
 				<div class="vs-pc-end">${__("Project khatam")}: ${this.UR && p.customer_ur ? this.esc(p.customer_ur) : this.esc(p.customer_name || p.customer)} &middot; ${this.esc(p.project)}</div></div>`;
 		}).join(""));
 		$list.find(".vs-complete").on("click", (e) => {
@@ -308,6 +311,11 @@ class VeneerScan {
 					if (reload) reload();
 				}));
 		});
+		$list.find(".vs-undo").on("click", (e) => this.undo_dialog(rows[cint($(e.currentTarget).attr("data-p"))], reload));
+		$list.find(".vs-matfix").on("click", (e) => {
+			const p = rows[cint($(e.currentTarget).attr("data-p"))];
+			this.material_dialog(p.lines[cint($(e.currentTarget).attr("data-l"))], reload);
+		});
 		$list.find(".vs-pedit").on("click", (e) => this.edit_project(rows[cint($(e.currentTarget).attr("data-p"))].project));
 		$list.find(".vs-pbsh").on("click", (e) => this.share($(e.currentTarget).attr("data-n"), $(e.currentTarget).attr("data-h")));
 		$list.find(".vs-vgive").on("click", (e) => {
@@ -328,6 +336,89 @@ class VeneerScan {
 			this.view = "scan";
 			this.render();
 		});
+	}
+
+	undo_dialog(p, reload) {
+		// owner: take the delivery back, or open the finished job too so its material can be corrected
+		frappe.call({ method: VS_API + "undo_info", args: { project: p.project }, freeze: true }).then((r) => {
+			const m = r.message;
+			if (!m) return;
+			const dl = m.deliveries || [], jobs = m.jobs || [], muted = "color:var(--text-muted)";
+			// delivered before any veneer was put on it: once the delivery is back, the line can be scanned
+			const nojob = (p.lines || []).filter((l) => l.has_bom && !(l.work_orders || []).length);
+			const box = "border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-bottom:6px";
+			const d = new frappe.ui.Dialog({ title: __("Wapis kholein: {0}", [this.esc(p.project)]), fields: [{ fieldtype: "HTML", fieldname: "h" }] });
+			const $h = d.fields_dict.h.$wrapper;
+			$h.html(`<div style="max-height:70vh;overflow-y:auto">
+				${dl.length && nojob.length ? `<div style="${box}">⚠ ${__("In par abhi koi maal nahi dala gaya")}: <b>${nojob.map((l) => this.esc((l.text || [])[0] || l.item_code)).join(", ")}</b><br>
+					<small>${__("Delivery wapis karein, phir 'Maal add (scan)' se veneer aur waste dalein.")}</small></div>` : ""}
+				${jobs.length ? `<div style="font-weight:600;margin-bottom:6px">${__("Kaunsa kaam theek karna hai?")}</div>` : ""}
+				${jobs.map((j, k) => `<label style="${box};display:flex;gap:10px;align-items:flex-start;font-weight:normal;${j.can ? "" : "opacity:.6"}">
+					<input type="checkbox" class="vs-uj" data-k="${k}" ${j.can ? "checked" : "disabled"} style="margin-top:4px">
+					<span><b>${this.esc(j.text)}</b><br><small style="${muted}">${this.esc(j.item)} &middot; ${this.esc(j.work_order)}</small>
+						${j.bundles.map((b) => `<br><small>${this.esc(b.item_code)} ${b.bundle_id ? `#${this.esc(b.bundle_no || b.bundle_id)}: ${this.num(b.pieces)} pcs &middot; ` : ""}${this.num(b.sqft)} sqft</small>`).join("")}
+						${j.waste ? `<br><small>${__("Waste wapis aaya tha")}: ${this.num(j.waste)} sqft</small>` : ""}
+						${j.can ? "" : `<br><small>${__("Purana Work Order, bundles scan nahi hue: yahan se nahi khulta")}</small>`}</span></label>`).join("")}
+				${dl.length ? `<div style="font-weight:600;margin:10px 0 6px">${__("Delivery jo wapis hogi")}</div>${dl.map((x) => `<div style="${box}"><b>${this.esc(x.name)}</b> &middot; ${frappe.datetime.str_to_user(x.date)}
+					<br><small style="${muted}">${x.lines.map((t) => this.esc(t)).join(", ")}</small></div>`).join("")}` : ""}
+				<div style="${muted};margin:8px 0"><small>${__("Bill aur payment nahi badlenge. Dobara mukammal aur deliver karne par entries us din ki tareekh par hongi.")}</small></div>
+				<div style="display:flex;flex-direction:column;gap:8px">
+					${jobs.some((j) => j.can) ? `<button class="btn btn-warning vs-uall">${__("Kaam wapis kholein (delivery samet)")}</button>` : ""}
+					${dl.length ? `<button class="btn btn-default vs-udel">${jobs.length ? __("Sirf delivery wapis") : __("Delivery wapis kholein")}</button>` : ""}
+					${!dl.length && m.status === "Completed" ? `<button class="btn btn-default vs-udel">${__("Sirf project dobara Open karein")}</button>` : ""}</div></div>`);
+			const run = (list, msg) => frappe.confirm(msg, () =>
+				frappe.call({ method: VS_API + "reopen_project", args: { project: p.project, jobs: JSON.stringify(list) }, freeze: true, freeze_message: __("Wapis khul raha hai...") }).then((q) => {
+					const o = q.message;
+					if (!o) return;
+					d.hide();
+					const waste = (o.jobs || []).filter((x) => x.waste);
+					frappe.msgprint({ title: __("Project wapis khul gaya"), indicator: "green", message:
+						((o.jobs || []).length ? `${__("Ab kaam ki line par:")}<br>• <b>${__("Maal add (scan)")}</b>: ${__("aur veneer dalein")}<br>• <b>${__("Maal theek karein")}</b>: ${__("ghatayein ya hatayein")}<br>${__("Phir 'Kaam ho gaya?' aur 'Delivery ho gayi?' dobara dabayein.")}`
+							: nojob.length ? __("Ab kaam ki line par 'Maal add (scan)' se veneer aur waste dalein, phir 'Kaam ho gaya?' aur 'Delivery ho gayi?' dabayein.")
+							: __("Ab 'Delivery ho gayi?' dobara dabayein jab maal jaye."))
+						+ (waste.length ? `<br><br>⚠ <b>${__("Pehle ye waste likha tha, mukammal karte waqt dobara likhein:")}</b><br>${waste.map((x) => `${this.esc(x.waste_note)} = ${this.num(x.waste)} sqft`).join("<br>")}` : "") });
+					if (reload) reload(); else this.render();
+				}));
+			$h.on("click", ".vs-uall", () => {
+				const list = $h.find(".vs-uj:checked").toArray().map((el) => jobs[cint($(el).attr("data-k"))].work_order);
+				if (!list.length) { frappe.msgprint(__("Kam az kam ek kaam chunein.")); return; }
+				run(list, __("{0} kaam wapis khulenge: un ka veneer stock mein wapis aa kar isi project ke liye rakha rahega. Pakka?", [list.length]));
+			});
+			$h.on("click", ".vs-udel", () => run([], dl.length ? __("Delivery cancel hogi aur maal stock mein wapis aayega. Pakka?") : __("Project dobara Open hoga. Pakka?")));
+			d.show();
+		});
+	}
+
+	material_dialog(l, reload) {
+		// correct the veneer on a job that is not finished yet: fewer pieces, or take a bundle off
+		const wo = (l.work_orders || []).find((w) => w.docstatus === 0), rows = l.bundles || [], left = rows.map((b) => (b.bundle_id ? flt(b.pieces) : flt(b.sqft)));
+		const d = new frappe.ui.Dialog({ title: __("Maal theek karein"), fields: [{ fieldtype: "HTML", fieldname: "h" }],
+			primary_action_label: __("Save"), primary_action: () => {
+				const out = {};
+				let bad = false;
+				rows.forEach((b, k) => {
+					const v = flt($h.find(`.vs-mfq[data-k="${k}"]`).val(), 3);
+					if (v < 0 || v > left[k] + 0.0005) bad = true;
+					if (Math.abs(v - left[k]) > 0.0005) out[b.name] = v;
+				});
+				if (bad) { frappe.msgprint(__("Yahan sirf kam kar sakte hain. Zyada karna ho to 'Maal add (scan)' se dalein.")); return; }
+				if (!Object.keys(out).length) { d.hide(); return; }
+				frappe.call({ method: VS_API + "edit_job_material", args: { work_order: wo.name, rows: JSON.stringify(out) }, freeze: true }).then((r) => {
+					if (!r.message) return;
+					d.hide();
+					frappe.show_alert({ message: __("Maal theek ho gaya"), indicator: "green" }, 5);
+					if (reload) reload(); else this.render();
+				});
+			} });
+		const $h = d.fields_dict.h.$wrapper;
+		$h.html(`<div>${(l.text || []).slice(0, 1).map((t) => `<b>${this.esc(t)}</b>`).join("")} <small style="color:var(--text-muted)">${this.esc(wo.name)}</small></div>
+			${rows.map((b, k) => `<div style="border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-top:6px">
+				<div>${this.esc(b.item_code)} ${b.bundle_id ? `<b>#${this.esc(b.bundle_no || b.bundle_id)}</b>` : ""} <small style="color:var(--text-muted)">${this.esc(b.size || "")} &middot; ${this.num(b.sqft)} sqft</small></div>
+				<div style="display:flex;gap:8px;align-items:center;margin-top:6px"><input class="form-control vs-mfq" data-k="${k}" inputmode="decimal" value="${left[k]}" style="width:90px">
+					<span>${b.bundle_id ? __("pieces") : "sqft"}</span><button class="btn btn-xs btn-danger vs-mfx" data-k="${k}" style="margin-left:auto">${__("Hata dein")}</button></div></div>`).join("")}
+			<div style="color:var(--text-muted);margin-top:8px"><small>${__("Aur veneer dalna ho to 'Maal add (scan)' use karein.")}</small></div>`);
+		$h.on("click", ".vs-mfx", (e) => { const $q = $h.find(`.vs-mfq[data-k="${$(e.currentTarget).attr("data-k")}"]`); $q.val(0); });
+		d.show();
 	}
 
 	project_pay(p) {
