@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.37.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.38.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -553,6 +553,30 @@ class VeneerScan {
 		return [c.customer_name, (c.phones || [])[0]].some((v) => (v || "").trim() === (c.name || "").trim()) ? "" : `<span class="vs-muted">${this.esc(c.name)}</span>`;
 	}
 
+	phone_clean(v) {
+		// 03001234567 from any way of writing it (+92 300..., 0300-...); "" when the digits are not complete
+		let x = (v || "").replace(/\D/g, "").replace(/^0092/, "");
+		if (x.startsWith("92") && x.length === 12) x = x.slice(2);
+		if (x.length === 10 && x.startsWith("3")) x = "0" + x;
+		return /^03\d{9}$/.test(x) ? x : "";
+	}
+
+	phone_hint(v) {
+		// while typing: how many digits are still missing, or too many
+		if (!(v || "").trim()) return "";
+		if (this.phone_clean(v)) return `<span style="color:var(--green-600)">✓ ${__("11 hinse poore")}</span>`;
+		const x = v.replace(/\D/g, "").replace(/^(0092|92)(?=3)/, "0").replace(/^3/, "03"), n = x.length;
+		const t = !x.startsWith("03") && n >= 2 ? __("Number 03 se shuru hona chahiye")
+			: n < 11 ? __("{0} hinse likhe, {1} aur chahiye", [n, 11 - n]) : __("{0} hinse zyada hain", [n - 11]);
+		return `<span style="color:var(--red-600)">${t}</span>`;
+	}
+
+	phone_confirm(name, nums, go) {
+		// read the number back before it is saved, in groups so it is easy to compare
+		frappe.confirm(`<div>${this.esc(name)}</div>${nums.map((x) => `<div style="font-size:24px;font-weight:700;letter-spacing:1px;margin:8px 0" dir="ltr">${this.esc(x.slice(0, 4))} ${this.esc(x.slice(4, 7))} ${this.esc(x.slice(7))}</div>`).join("")}
+			<div>${nums.length > 1 ? __("Yehi numbers hain?") : __("Yehi number hai?")}</div>`, go);
+	}
+
 	phone_dialog(c, done) {
 		// all numbers of one customer: the main one gets the bills on WhatsApp; any of them finds this account
 		let list = (c.phones || []).slice();
@@ -562,7 +586,7 @@ class VeneerScan {
 				const more = ($h.find(".vs-phin").val() || "").trim();
 				if (more && !add()) return;
 				if (!list.length) { frappe.msgprint(__("Kam az kam ek number likhein.")); return; }
-				frappe.call({ method: VS_API + "save_customer_phones", args: { customer: c.name, phones: JSON.stringify(list) }, freeze: true }).then((r) => {
+				const send = () => frappe.call({ method: VS_API + "save_customer_phones", args: { customer: c.name, phones: JSON.stringify(list) }, freeze: true }).then((r) => {
 					const m = r.message;
 					if (!m) return;
 					if (m.taken) {
@@ -577,18 +601,14 @@ class VeneerScan {
 					frappe.show_alert({ message: __("Number save ho gaye"), indicator: "green" }, 5);
 					done();
 				});
+				const fresh = list.filter((x) => !had.includes(x));
+				if (fresh.length) this.phone_confirm(c.customer_name || c.name, fresh, send); else send();
 			} });
 		const $h = d.fields_dict.h.$wrapper;
-		const clean = (v) => {
-			let x = (v || "").replace(/\D/g, "").replace(/^0092/, "");
-			if (x.startsWith("92") && x.length === 12) x = x.slice(2);
-			if (x.length === 10 && x.startsWith("3")) x = "0" + x;
-			return /^03\d{9}$/.test(x) ? x : "";
-		};
 		const err = (t) => $h.find(".vs-pherr").text(t || "");
 		const add = () => {
-			const x = clean($h.find(".vs-phin").val());
-			if (!x) { err(__("Number sahi likhein, jaise 03001234567")); return false; }
+			const x = this.phone_clean($h.find(".vs-phin").val());
+			if (!x) { $h.find(".vs-pherr").html(this.phone_hint($h.find(".vs-phin").val()) || __("Number likhein, jaise 03001234567")); return false; }
 			if (!list.includes(x)) list.push(x);
 			$h.find(".vs-phin").val("");
 			err();
@@ -604,6 +624,7 @@ class VeneerScan {
 			<button class="btn btn-default vs-pha" style="white-space:nowrap">+ ${__("Aur number")}</button></div><div class="vs-pherr" style="color:var(--red-600);margin-top:8px"></div>`);
 		draw();
 		$h.on("click", ".vs-pha", add);
+		$h.on("input", ".vs-phin", (e) => $h.find(".vs-pherr").html(this.phone_hint(e.target.value)));
 		$h.on("click", ".vs-phm", (e) => { const x = list.splice(cint($(e.currentTarget).attr("data-k")), 1)[0]; list.unshift(x); draw(); });
 		$h.on("click", ".vs-phx", (e) => { list.splice(cint($(e.currentTarget).attr("data-k")), 1); draw(); });
 		d.show();
@@ -2423,7 +2444,9 @@ class VeneerScan {
 			],
 			primary_action_label: __("Banayein"),
 			primary_action: (v) => {
-				frappe.call({ method: VS_API + "create_customer", args: v, freeze: true }).then((r) => {
+				const ph = this.phone_clean(v.phone);
+				if (!ph) { frappe.msgprint(this.phone_hint(v.phone) || __("Number likhein, jaise 03001234567")); return; }
+				this.phone_confirm(v.customer_name, [ph], () => frappe.call({ method: VS_API + "create_customer", args: v, freeze: true }).then((r) => {
 					const m = r.message || {};
 					if (m.exists) {
 						const c = m.customer;
@@ -2443,11 +2466,13 @@ class VeneerScan {
 					d.hide();
 					frappe.show_alert({ message: __("Customer ban gaya: {0}", [m.customer.name]), indicator: "green" }, 5);
 					pick(m.customer);
-				});
+				}));
 			},
 		});
 		d.show();
 		d.fields_dict.phone.$input.attr("inputmode", "tel");
+		const $hint = $('<div style="margin-top:4px"></div>').insertAfter(d.fields_dict.phone.$input);
+		d.fields_dict.phone.$input.on("input", (e) => $hint.html(this.phone_hint(e.target.value)));
 	}
 
 	choose_customer(c) {
