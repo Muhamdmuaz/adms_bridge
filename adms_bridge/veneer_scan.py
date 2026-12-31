@@ -1807,6 +1807,19 @@ def _project_bill(so, project, terms, discount, posting_date=None, amended_from=
 	return si
 
 
+def _project_name(customer_name, title, date, exclude=None):
+	"""'Khalid Mehmood - Bed Back (28/12/2026)'. A project's name must be its own: a second one of the same customer on the
+	same day (and with the same work name) gets a number, 'Khalid Mehmood - 2 (28/12/2026)'."""
+	base = customer_name + (" - " + title.strip() if (title or "").strip() else "")
+	for n in range(1, 100):
+		tail = "{0} ({1})".format("" if n == 1 else (" {0}" if base != customer_name else " - {0}").format(n), date)
+		name = base[:140 - len(tail)] + tail  # the number and date always fit
+		hit = frappe.db.get_value("Project", {"project_name": name}, "name")
+		if not hit or hit == exclude:
+			return name
+	return name
+
+
 @frappe.whitelist()
 def create_project(data):
 	"""New project from scan: Project + Sales Order (submitted) + its bill. data = {customer, title, lines, discount, note}.
@@ -1828,9 +1841,9 @@ def create_project(data):
 		frappe.throw(_("Note likhna zaroori hai."))
 	title = (d.title or "").strip()
 	cname = frappe.db.get_value("Customer", customer, "customer_name") or customer
-	pname = "{0}{1} ({2})".format(cname, (" - " + title) if title else "", frappe.utils.formatdate(today, "dd/MM/yyyy"))
+	pname = _project_name(cname, title, frappe.utils.formatdate(today, "dd/MM/yyyy"))
 
-	proj = frappe.get_doc({"doctype": "Project", "project_name": pname[:140], "customer": customer, "company": company,
+	proj = frappe.get_doc({"doctype": "Project", "project_name": pname, "customer": customer, "company": company,
 		"status": "Open", "expected_start_date": today})
 	proj.flags.ignore_permissions = True
 	proj.insert()
@@ -2066,9 +2079,9 @@ def update_project(project, data):
 	title = (d.title or "").strip()
 	m = _PNAME.match(p.project_name or "")
 	if m:
-		pname = "{0}{1} ({2})".format(m.group(1), (" - " + title) if title else "", m.group(3))
+		pname = _project_name(m.group(1), title, m.group(3), exclude=p.name)
 		if pname != p.project_name:
-			frappe.db.set_value("Project", p.name, "project_name", pname[:140])
+			frappe.db.set_value("Project", p.name, "project_name", pname)
 	si = _project_bill(so, p.name, terms, discount, posting_date=submitted[0].posting_date if submitted else None,
 		amended_from=submitted[0].name if len(submitted) == 1 else None, links=links)
 	amount = flt(si.rounded_total or si.grand_total)

@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.39.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.39.1"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
