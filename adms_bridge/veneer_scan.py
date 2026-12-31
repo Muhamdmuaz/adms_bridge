@@ -1613,7 +1613,7 @@ def wood_list():
 
 
 def _form_sizes(sizes, customer_sheet=False):
-	"""[{L, W, pcs, sL, sW}] -> sizes with SQFT (their notation 40-3 = 40 3/8 allowed). With the customer's own sheet,
+	"""[{L, W, pcs, sL, sW}] -> sizes with SQFT (40-3 = 40 3/8 allowed). With the customer's own sheet,
 	sL x sW is the sheet that came; L x W is what is made and charged."""
 	if isinstance(sizes, str):
 		sizes = json.loads(sizes or "[]")
@@ -2197,26 +2197,18 @@ WASTE_WAREHOUSE = "Veneer Department - UTPL"
 
 
 def _parse_inch(v):
-	"""Their size notation: '40-3' or '40.3' means 40 3/8 inch; anything else is read as a plain number.
-	A number (not text) was already worked out by the page and stays as it is."""
+	"""Sizes as they write them: a point is a plain decimal (1.5 = one and a half inch = 1 inch 4 sutar); sutar (eighths)
+	only with a dash: 40-3 = 40 3/8. A number (not text) stays as it is."""
 	if isinstance(v, (int, float)):
 		return flt(v)
 	txt = str(v if v is not None else "").strip()
-	m = re.fullmatch(r"(\d+)(?:[-.]([0-7]))?", txt)
-	if m:
-		return flt(m.group(1)) + (flt(m.group(2)) / 8 if m.group(2) else 0)
-	return flt(txt)
+	m = re.fullmatch(r"(\d+)-([0-7])", txt)
+	return flt(m.group(1)) + flt(m.group(2)) / 8 if m else flt(txt)
 
 
 def _inch_text(v):
-	"""A saved size (decimal inches) as text that _parse_inch reads back as the same size: 14.5 -> '14-4' (as '14.5' it would
-	become 14 5/8), 20.7 -> '20.70'."""
-	v = flt(v, 4)
-	whole, eighths = int(v), (v - int(v)) * 8
-	if abs(eighths - round(eighths)) < 0.0001:
-		return "{0}-{1}".format(whole, int(round(eighths))) if eighths > 0.0001 else str(whole)
-	txt = "{0:g}".format(v)
-	return txt + "0" if len(txt.split(".")[-1]) == 1 else txt
+	"""A saved size (decimal inches) as the text a form shows: 14.5 -> '14.5', 45.0 -> '45'."""
+	return "{0:.4f}".format(flt(v, 4)).rstrip("0").rstrip(".")
 
 
 def _waste_back(waste):

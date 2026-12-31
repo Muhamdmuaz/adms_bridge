@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.40.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.40.1"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -767,7 +767,7 @@ class VeneerScan {
 				{ fieldtype: "HTML", fieldname: "wpick", options: `<button class="btn btn-default btn-sm vs-wsale-pick">🪵 ${__("Lakdi chunein")}</button>` },
 				{ fieldtype: "Link", fieldname: "wood", options: "Item", reqd: 1, label: __("Lakdi (bill par yehi naam aayega)"),
 					get_query: () => ({ filters: { has_batch_no: 1, disabled: 0 } }) },
-				{ fieldtype: "Small Text", fieldname: "sizes", label: __("Sizes: har line par L x W x pieces (jaise 40-3 x 12 x 5)") },
+				{ fieldtype: "Small Text", fieldname: "sizes", label: __("Sizes: har line par L x W x pieces (jaise 40.5 x 12 x 5)") },
 				{ fieldtype: "HTML", fieldname: "calc" },
 				{ fieldtype: "Float", fieldname: "sqft", label: __("Ya seedha SQFT (agar sizes nahi likhe)") },
 				{ fieldtype: "HTML", fieldname: "note", options: `<div class="vs-muted"><small>${__("Bill par sirf lakdi ka naam aur sizes jayenge. Stock Waste-Veneer se niklegi.")}</small></div>` },
@@ -902,14 +902,14 @@ class VeneerScan {
 				...(ask ? [
 					{ fieldtype: "Data", fieldname: "cl", label: __("Bill par lambai (inch)"), depends_on: "eval:!doc.is_strips",
 						default: existing ? (existing.csize ? existing.csize.L : "") : (flt(info.bpsq) ? this.inch_text(info.BL) : ""),
-						description: __("Customer ka size. Khaali chhorein to system size lagega. 40-3 = 40 3/8") },
+						description: __("Customer ka size. Khaali chhorein to system size lagega. 40.5 = saadhe 40, 40-3 = 40 inch 3 sutar") },
 					{ fieldtype: "Data", fieldname: "cw", label: __("Bill par chaurai (inch)"), depends_on: "eval:!doc.is_strips",
 						default: existing ? (existing.csize ? existing.csize.W : "") : (flt(info.bpsq) ? this.inch_text(info.BW) : "") },
 				] : []),
 				{ fieldtype: "HTML", fieldname: "calc" },
 				{ fieldtype: "Check", fieldname: "is_strips", label: __("Clapper par strips banai hain"), default: existing && existing.strips ? 1 : 0 },
 				{ fieldtype: "Data", fieldname: "sl", label: __("Strip lambai (inch)"), depends_on: "is_strips", default: existing && existing.strips ? existing.strips.sl : "",
-					description: __("40-3 = 40 3/8") },
+					description: __("40.5 = saadhe 40, 40-3 = 40 inch 3 sutar") },
 				{ fieldtype: "Data", fieldname: "sw", label: __("Strip chaurai (inch)"), depends_on: "is_strips", default: existing && existing.strips ? existing.strips.sw : "" },
 				{ fieldtype: "Int", fieldname: "sc", label: __("Kitni strips bani"), depends_on: "is_strips", default: existing && existing.strips ? existing.strips.sc : null },
 				{ fieldtype: "HTML", fieldname: "scalc", depends_on: "is_strips" },
@@ -1995,7 +1995,7 @@ class VeneerScan {
 		// 'only material came': sizes now, everything else later
 		const np = this.np, inp = (z, k, f, ph, w, mode) => `<input class="form-control vs-im" data-k="${k}" data-f="${f}" ${mode ? `inputmode="${mode}"` : ""} placeholder="${ph}" value="${this.esc(z[f])}" style="${w ? `width:${w}px` : "flex:1;min-width:0"}">`;
 		return `<div class="vs-sub">3. ${__("Customer kya de kar gaya")}</div>
-			<div class="vs-card"><div class="vs-muted"><small>${__("Size inch mein: L x W x kitne piece. 40-3 = 40 3/8")}</small></div>
+			<div class="vs-card"><div class="vs-muted"><small>${__("Size inch mein: L x W x kitne piece. 40.5 = saadhe 40, 40-3 = 40 inch 3 sutar")}</small></div>
 				${np.mat.map((z, k) => `<div style="border-bottom:1px solid var(--border-color);padding:8px 0">
 					<div class="vs-wrow">${inp(z, k, "L", "L", 66, "decimal")}<span>x</span>${inp(z, k, "W", "W", 66, "decimal")}<span>x</span>${inp(z, k, "pcs", __("Pcs"), 58, "decimal")}
 						${np.mat.length > 1 ? `<button class="btn btn-xs btn-default vs-imx" data-k="${k}" style="margin-left:auto">&times;</button>` : ""}</div>
@@ -2247,8 +2247,8 @@ class VeneerScan {
 			<div class="vs-wrow"><span class="vs-npzl">SQFT</span>
 				<input class="form-control vs-np-l" data-i="${i}" data-f="sqft" inputmode="decimal" value="${this.esc(l.sqft)}" style="width:90px">
 				<button class="btn btn-xs btn-default vs-npsz" data-i="${i}">${__("Size likhein")}</button></div>`
-			: `<div class="vs-muted"><small>${cs ? __("Pehle customer ki sheet ka size, phir design ka size (charge design par lagega). 40-3 = 40 3/8")
-				: __("Size inch mein: L x W x pieces. 40-3 = 40 3/8")}</small></div>
+			: `<div class="vs-muted"><small>${cs ? __("Pehle customer ki sheet ka size, phir design ka size (charge design par lagega). 40.5 = saadhe 40, 40-3 = 40 inch 3 sutar")
+				: __("Size inch mein: L x W x pieces. 40.5 = saadhe 40, 40-3 = 40 inch 3 sutar")}</small></div>
 			${(l.sizes || []).map((z, k) => `<div class="vs-npz">
 				${cs ? `<div class="vs-wrow"><span class="vs-npzl">${__("Sheet")}</span>${zin(z, k, "sL", "L")}<span>x</span>${zin(z, k, "sW", "W")}</div>` : ""}
 				<div class="vs-wrow"><span class="vs-npzl">${cs ? __("Design") : __("Size")}</span>${zin(z, k, "L", "L")}<span>x</span>${zin(z, k, "W", "W")}<span>x</span>${zin(z, k, "pcs", __("Pcs"), 52)}
@@ -2626,18 +2626,16 @@ class VeneerScan {
 
 	// ------------------------------------------------------------ complete job (+ waste)
 	inch_text(v) {
-		// a saved size as text that parse_inch reads back as the same size: 14.5 -> "14-4" (typed "14.5" means 14 5/8)
-		const n = flt(v, 4), whole = Math.floor(n), e = (n - whole) * 8;
-		if (Math.abs(e - Math.round(e)) < 0.0001) return Math.round(e) ? `${whole}-${Math.round(e)}` : String(whole);
-		const t = String(n);
-		return t.split(".")[1].length === 1 ? t + "0" : t;
+		// a saved size as the text a form shows: 14.5 -> "14.5"
+		return String(flt(v, 4));
 	}
 
 	parse_inch(v) {
 		if (typeof v === "number") return v;
 		const t = String(v == null ? "" : v).trim();
-		const m = t.match(/^(\d+)(?:[-.]([0-7]))?$/);
-		if (m) return flt(m[1]) + (m[2] ? flt(m[2]) / 8 : 0);
+		// a point is a plain decimal (1.5 = one and a half inch); sutar only with a dash: 40-3 = 40 3/8
+		const m = t.match(/^(\d+)-([0-7])$/);
+		if (m) return flt(m[1]) + flt(m[2]) / 8;
 		return flt(t);
 	}
 
@@ -2657,7 +2655,7 @@ class VeneerScan {
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Wapis")}</button><b>${__("Kaam Mukammal")}</b></div>
 			${this.target_html()}
 			<div class="vs-sub">${l.all ? __("Har kaam ka Work Order khud banega aur veneer, waste samet, SQFT ke hisaab se bant jayega.") : __("Work Order") + ": " + this.esc(l.complete_wo)}</div>
-			<div class="vs-muted">${__("Har bundle ke neeche bacha hua waste likhein (size inch mein: 40-3 = 40 3/8). Waste na ho to khali chhor dein.")}</div>
+			<div class="vs-muted">${__("Har bundle ke neeche bacha hua waste likhein (size inch mein: 40.5 = saadhe 40, 40-3 = 40 inch 3 sutar). Waste na ho to khali chhor dein.")}</div>
 			${bundles.map((b) => `<div class="vs-card">
 				<div><b>${b.bundle_id ? "#" + this.esc(b.bundle_no || "-") : __("Waste se")}</b> ${this.esc(b.bundle_id || b.size || "")} &middot; ${this.esc(b.item_code)}</div>
 				<div class="vs-muted">${__("Laga")}: ${b.bundle_id ? this.num(b.pieces) + " pcs &middot; " : ""}${this.num(b.sqft)} sqft</div>

@@ -17,9 +17,10 @@ def test_round_trip():
 	for v in [48, 100, 14.5, 13.125, 8.375, 20.7, 33.6, 13.2, 159.75, 0.875, 7.0625, 0.5]:
 		assert abs(f["_parse_inch"](f["_inch_text"](v)) - v) < 0.0001, v
 		assert abs(f["_parse_inch"](f["_inch_text"](str(v))) - v) < 0.0001, v
-	assert f["_inch_text"]("14.5") == "14-4"
+	assert f["_inch_text"]("14.5") == "14.5" and f["_inch_text"](45.0) == "45" and f["_inch_text"](100) == "100"
 
 
 def test_typed_and_worked_out():
 	p = _load()["_parse_inch"]
-	assert p("40-3") == p("40.3") == 40.375 and p(14.5) == 14.5 and p("14.5") == 14.625
+	assert p("1.5") == p("1-4") == p(1.5) == 1.5  # a point is never sutar
+	assert p("40-3") == 40.375 and p("40.3") == 40.3 and p("8.375") == 8.375 and p("") == p(None) == 0
