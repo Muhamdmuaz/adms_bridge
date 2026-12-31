@@ -2794,10 +2794,13 @@ def make_return(invoice, lines, refund=None):
 def _bill_discount(invoice):
 	"""(discount given on a bill - in its payments or as discount entries -, part of it already taken back by returns)."""
 	given = flt(frappe.db.sql(
-		"""select sum(d.amount) from `tabPayment Entry Deduction` d join `tabPayment Entry` p on p.name = d.parent
-		where p.docstatus = 1 and d.account = %s and exists (select 1 from `tabPayment Entry Reference` r
-			where r.parent = p.name and r.reference_doctype = 'Sales Invoice' and r.reference_name = %s)""",
-		(DISCOUNT_ACCOUNT, invoice))[0][0])
+		"""select sum(d.amount * (select sum(r.allocated_amount) from `tabPayment Entry Reference` r
+				where r.parent = p.name and r.reference_doctype = 'Sales Invoice' and r.reference_name = %(si)s)
+				/ (select sum(r.allocated_amount) from `tabPayment Entry Reference` r where r.parent = p.name))
+			from `tabPayment Entry Deduction` d join `tabPayment Entry` p on p.name = d.parent
+			where p.docstatus = 1 and d.account = %(acc)s and exists (select 1 from `tabPayment Entry Reference` r
+				where r.parent = p.name and r.reference_doctype = 'Sales Invoice' and r.reference_name = %(si)s)""",
+		{"acc": DISCOUNT_ACCOUNT, "si": invoice})[0][0])
 	given += flt(frappe.db.sql(
 		"""select sum(a.credit_in_account_currency) from `tabJournal Entry Account` a join `tabJournal Entry` j on j.name = a.parent
 		where j.docstatus = 1 and j.user_remark like %s and a.reference_type = 'Sales Invoice' and a.reference_name = %s""",
@@ -3013,6 +3016,8 @@ def _pe_rows(where, args):
 	return frappe.db.sql(
 		f"""select p.name, p.posting_date, p.docstatus, p.payment_type, p.paid_to, p.paid_from, p.paid_amount,
 			p.reference_no, p.owner, p.party_name, p.remarks, r.reference_name as invoice, r.allocated_amount,
+			(select sum(x.allocated_amount) from `tabPayment Entry Reference` x where x.parent = p.name) as all_allocated,
+			(select count(*) from `tabPayment Entry Reference` x where x.parent = p.name) as n_bills,
 			(select sum(d.amount) from `tabPayment Entry Deduction` d where d.parent = p.name) as discount,
 			(select group_concat(f.file_url) from `tabFile` f where f.attached_to_doctype = 'Payment Entry'
 				and f.attached_to_name = p.name) as files
@@ -3059,6 +3064,11 @@ def _payments(invoice):
 		d = _pe_dict(r)
 		if d["mode"] == "online" and not owner and not (d["pending"] and r.owner == frappe.session.user):
 			continue
+		if cint(r.n_bills) > 1 and flt(r.all_allocated):
+			# one payment for several bills: this bill shows only its own part
+			d["whole"], part = d["amount"], flt(r.allocated_amount) / flt(r.all_allocated)
+			d["discount"] = flt(d["discount"] * part, 2)
+			d["amount"] = flt(flt(r.allocated_amount) - d["discount"], 2)
 		out.append(d)
 	out += [_je_dict(r) for r in _je_rows("a.reference_name = %s and j.docstatus < 2", (invoice,))]
 	return out
@@ -3167,17 +3177,59 @@ def submit_bill(invoice, rates):
 
 
 @frappe.whitelist()
-def record_payment(invoice, mode, amount, discount=0, reference=None, image=None, posting_date=None, extra_as=None):
+def open_bills(customer):
+	"""The customer's submitted bills that still have money due, oldest first: one payment can settle several."""
+	_check_role()
+	out = []
+	for b in frappe.get_all("Sales Invoice", filters={"customer": customer, "docstatus": 1, "is_return": 0, "outstanding_amount": [">", 0.99]},
+			fields=["name", "posting_date", "project", "outstanding_amount"], order_by="posting_date asc, creation asc"):
+		due = flt(flt(b.outstanding_amount) - _pending_total(b.name), 2)
+		if due > 0.99:
+			txt = _lines_text(frappe.db.get_value("Sales Invoice Item", {"parent": b.name, "idx": 1}, "description"))
+			out.append({"name": b.name, "date": str(b.posting_date), "project": b.project or "", "due": due, "text": txt[0] if txt else ""})
+	return out
+
+
+def _split_payment(bills, money):
+	"""[(name, due)] oldest first -> [(name, part)]: each bill is filled before the next one gets anything."""
+	out, left = [], flt(money, 2)
+	for name, due in bills:
+		part = min(flt(due, 2), left)
+		if part > 0.009:
+			out.append((name, flt(part, 2)))
+			left = flt(left - part, 2)
+	return out
+
+
+@frappe.whitelist()
+def record_payment(invoice, mode, amount, discount=0, reference=None, image=None, posting_date=None, extra_as=None, others=None):
 	"""Payment against a submitted veneer bill. The owner's is booked at once; anyone else's waits as a draft
-	until the owner confirms it (cash: when he gets the cash; online: after checking the bank)."""
+	until the owner confirms it (cash: when he gets the cash; online: after checking the bank).
+	others = more open bills of the same customer paid with the same money: one entry, the oldest bill filled first."""
 	_check_role()
 	amount, discount = flt(amount), flt(discount)
+	others = [n for n in dict.fromkeys(json.loads(others) if isinstance(others, str) and others else (others or [])) if n != invoice]
 	si = frappe.get_doc("Sales Invoice", invoice)
 	if si.docstatus != 1:
 		frappe.throw(_("Pehle bill submit karein."))
 	due = flt(si.outstanding_amount) - _pending_total(si.name)
+	bills, projects = [(si.name, due, si.posting_date, si.creation)], {si.project} - {None, ""}
+	for n in others:
+		o = frappe.db.get_value("Sales Invoice", n, ["name", "customer", "debit_to", "docstatus", "is_return", "outstanding_amount",
+			"posting_date", "creation", "project"], as_dict=True)
+		if not o or o.docstatus != 1 or o.is_return or o.customer != si.customer or o.debit_to != si.debit_to:
+			frappe.throw(_("Bill {0} is customer ka khula bill nahi.").format(n))
+		d = flt(o.outstanding_amount) - _pending_total(n)
+		if d <= 0.99:
+			frappe.throw(_("Bill {0} par ab kuch baqi nahi; page dobara kholein.").format(n))
+		bills.append((o.name, d, o.posting_date, o.creation))
+		projects |= {o.project} - {None, ""}
+	bills.sort(key=lambda b: (str(b[2]), str(b[3])))
+	due = flt(sum(b[1] for b in bills), 2) if others else due
 	if amount <= 0 and discount <= 0:
 		frappe.throw(_("Amount likhein."))
+	if others and amount <= 0:
+		frappe.throw(_("Sirf discount ek waqt mein ek hi bill par lagta hai."))
 	# a customer may pay more than the bill. extra_as says where the extra goes:
 	# "round" = Round Off (income): the bill closes and the customer's ledger shows no difference;
 	# "credit" = stays on the customer's account as an advance for the next bill.
@@ -3216,14 +3268,15 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 		"mode_of_payment": mop, "party_type": "Customer", "party": si.customer,
 		"paid_from": si.debit_to, "paid_to": paid_to, "paid_amount": amount, "received_amount": amount,
 		"reference_no": reference or None, "reference_date": on if reference else None, "cost_center": cc,
-		"project": si.project or None,
+		# money for bills of different projects belongs to no single one: the bills carry it
+		"project": (list(projects)[0] if len(projects) == 1 and (not extra or len(bills) == 1) else None),
 		"custom_remarks": 1,  # keep the tag: ERPNext rewrites remarks otherwise
-		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}{5}".format(SCAN_TAG, mode.title(), si.name,
+		"remarks": "{0} {1} payment for {2} ({3}) - received by {4}{5}".format(SCAN_TAG, mode.title(), ", ".join(b[0] for b in bills),
 			si.customer_name, _user_label(frappe.session.user),
 			"" if not extra else (". Rs {0} bill se zyada aaye ({1})".format(frappe.utils.fmt_money(extra, precision=0),
 				"round off" if extra_as == "round" else "customer ke khate mein advance"))),
-		"references": [{"reference_doctype": "Sales Invoice", "reference_name": si.name,
-			"allocated_amount": flt(amount + discount - extra, 2)}],
+		"references": [{"reference_doctype": "Sales Invoice", "reference_name": n, "allocated_amount": part}
+			for n, part in _split_payment([(b[0], b[1]) for b in bills], amount + discount - extra)],
 		"deductions": [{"account": DISCOUNT_ACCOUNT, "cost_center": cc, "amount": discount, "description": "Discount"}] if discount else [],
 	})
 	if extra_as == "round":
@@ -3242,8 +3295,9 @@ def record_payment(invoice, mode, amount, discount=0, reference=None, image=None
 			_user_label(frappe.session.user), "Cash" if mode == "cash" else "Online",
 			frappe.utils.fmt_money(amount, precision=0), ((", discount Rs " + frappe.utils.fmt_money(discount, precision=0)) if discount else "")
 			+ ((", Rs {0} zyada ({1})".format(frappe.utils.fmt_money(extra, precision=0), "round off" if extra_as == "round" else "advance")) if extra else ""),
-			si.customer_name, si.name), "Payment Entry", pe.name)
+			si.customer_name, ", ".join(b[0] for b in bills)), "Payment Entry", pe.name)
 	return {"name": pe.name, "status": status, "extra": extra, "extra_as": extra_as,
+		"bills": [{"name": b[0], "outstanding": flt(frappe.db.get_value("Sales Invoice", b[0], "outstanding_amount"))} for b in bills],
 		"outstanding": flt(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"))}
 
 
@@ -3640,7 +3694,13 @@ def pending_payments():
 	if not owner:
 		where += " and p.owner = %s"
 		args.append(frappe.session.user)
-	rows = [_pe_dict(r) for r in _pe_rows(where, args)]
+	rows = []
+	for r in _pe_rows(where, args):
+		same = next((d for d in rows if d["name"] == r.name), None)
+		if same:  # one payment for several bills is one line, its money counted once
+			same["invoice"] = ", ".join(x for x in (same["invoice"], r.invoice) if x)
+		else:
+			rows.append(_pe_dict(r))
 	rows += [_je_dict(r) for r in _je_rows("j.docstatus = 0" + ("" if owner else " and j.owner = %s"), [] if owner else [frappe.session.user])]
 	returns = []
 	rf = {"is_return": 1, "docstatus": 0, "remarks": ["like", SCAN_TAG + "%"]}

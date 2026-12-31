@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.38.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.39.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -1400,17 +1400,31 @@ class VeneerScan {
 	view_pay() {
 		const h = this.bill;
 		const owner = frappe.user.has_role("System Manager");
-		const due = Math.max(flt(h.outstanding) - flt(h.pending_amount), 0);
+		const base = Math.max(flt(h.outstanding) - flt(h.pending_amount), 0);
 		this.pay_mode = this.pay_mode || "cash";
 		const ps = this.pay_state = this.pay_state && this.pay_state.bill === h.name ? this.pay_state
-			: { bill: h.name, amount: due, discount: "", reference: "", date: frappe.datetime.get_today(), amt_touched: false, file: null, ocr: null, extra_as: null };
+			: { bill: h.name, open: null, others: [], amount: base, discount: "", reference: "", date: frappe.datetime.get_today(), amt_touched: false, file: null, ocr: null, extra_as: null };
 		const online = this.pay_mode === "online";
 		const adv = h.kind === "advance";
+		// other open bills of this customer ticked to be paid with the same money; the oldest bill is filled first
+		const picked = (ps.open || []).filter((b) => ps.others.includes(b.name));
+		const due = flt(base + picked.reduce((a, b) => a + flt(b.due), 0), 2);
+		const me = (ps.open || []).find((b) => b.name === h.name);
+		const chain = picked.length ? (ps.open || []).filter((b) => b.name === h.name || ps.others.includes(b.name)) : [];
+		if (picked.length && !me) chain.push({ name: h.name, due: base });
+		const short = (n) => this.esc(n.replace(/^ACC-SINV-\d{4}-0*/, "SI-"));
 		this.$root.html(`
 			<div class="vs-bar"><button class="btn btn-default btn-sm vs-back">&larr; ${__("Baad mein")}</button><b>${adv ? __("Advance") : __("Payment")}</b></div>
 			<div class="vs-target vs-green-bg"><div><b>${this.cname(h.customer_name, h.customer_ur)}</b> <span>${this.esc(h.customer)}</span></div>
-				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(due)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div>
+				<div>${this.esc(h.name)} &middot; ${__("Baqi")}: <b>${format_currency(base)}</b>${flt(h.pending_amount) ? ` <small>(${format_currency(h.pending_amount)} ${__("confirm ka intezar")})</small>` : ""}</div>
 				${adv ? `<div><small>${__("Bill abhi submit nahi hua: ye advance Sales Order mein lagega")}</small></div>` : ""}</div>
+			${(ps.open || []).some((b) => b.name !== h.name) ? `<div class="vs-card" style="border-left:4px solid var(--blue-500)">
+				<div><b>${__("Isi payment se aur bill bhi settle karein?")}</b></div>
+				${ps.open.filter((b) => b.name !== h.name).map((b) => `<label style="display:flex;gap:10px;align-items:flex-start;margin:8px 0 0;font-weight:normal">
+					<input type="checkbox" class="vs-pob" data-n="${this.esc(b.name)}" ${ps.others.includes(b.name) ? "checked" : ""} style="margin-top:4px">
+					<span style="flex:1"><b>${short(b.name)}</b> &middot; ${frappe.datetime.str_to_user(b.date)} <small class="vs-muted">${this.esc(b.project || __("Veneer sale"))}${b.text ? ` &middot; ${this.esc(b.text)}` : ""}</small></span>
+					<b>${format_currency(b.due)}</b></label>`).join("")}
+				${picked.length ? `<div class="vs-total" style="margin-top:8px">${__("{0} bill ka kul baqi", [picked.length + 1])}: ${format_currency(due)}</div>` : ""}</div>` : ""}
 			<div class="vs-credit-box"></div>
 			<label style="margin-top:10px">📷 ${__("Picture (slip / screenshot)")}</label><input type="file" class="form-control vs-pimg" accept="image/*,application/pdf">
 			<div class="vs-ocr"></div>
@@ -1427,7 +1441,20 @@ class VeneerScan {
 				: (!online ? __("Ye cash owner ko dena hai. Owner ke tick karne par payment darj hogi.") : __("Owner bank mein check karke confirm karenge, tab payment darj hogi."))}</div>
 			<div class="vs-total vs-pcalc"></div>
 			<button class="btn vs-big vs-blue vs-pgo">${adv ? __("Confirm: Advance") : __("Confirm: Payment")}</button>`);
-		if (!adv) this.load_credit(h, due);
+		if (!adv) this.load_credit(h, base);
+		if (!adv && !ps.open) {
+			frappe.call({ method: VS_API + "open_bills", args: { customer: h.customer } }).then((r) => {
+				ps.open = r.message || [];
+				if (this.view === "pay" && this.pay_state === ps && ps.open.some((b) => b.name !== h.name)) this.render();
+			});
+		}
+		this.$root.find(".vs-pob").on("change", (e) => {
+			const n = $(e.currentTarget).attr("data-n"), b = ps.open.find((x) => x.name === n), on = $(e.currentTarget).is(":checked");
+			ps.others = on ? ps.others.concat(n) : ps.others.filter((x) => x !== n);
+			ps.extra_as = null;
+			if (!ps.amt_touched) ps.amount = Math.max(flt(due + (on ? 1 : -1) * flt(b.due) - flt(ps.discount), 2), 0);
+			this.render();
+		});
 		const $amt = this.$root.find(".vs-pamt"), $dis = this.$root.find(".vs-pdis");
 		// money over the bill: Round off (income, the bill closes and the ledger shows no difference)
 		// or Advance (stays on the customer's account); until chosen, up to Rs 10 rounds off
@@ -1435,6 +1462,16 @@ class VeneerScan {
 		const extra_txt = (ex) => extra_as(ex) === "round"
 			? __("{0} bill se zyada: round off mein jayenge, bill poora ho jayega", [format_currency(ex)])
 			: __("{0} bill se zyada: customer ke khate mein advance (credit) rahenge", [format_currency(ex)]);
+		const split_txt = () => {
+			// which bill gets how much, and what stays open on it
+			if (!chain.length) return "";
+			let left = Math.min(flt(ps.amount) + flt(ps.discount), due);
+			return `<div style="font-weight:normal;margin-top:6px">${chain.map((b) => {
+				const part = Math.min(flt(b.due), left), rest = flt(b.due - part, 2);
+				left = flt(left - part, 2);
+				return `<div>${short(b.name)}: <b>${format_currency(part)}</b> ${rest <= 0.99 ? `<span style="color:var(--green-600)">✓ ${__("poora")}</span>` : `<span style="color:var(--red-600)">${__("baqi")} ${format_currency(rest)}</span>`}</div>`;
+			}).join("")}</div>`;
+		};
 		const calc = () => {
 			ps.amount = $amt.val(); ps.discount = $dis.val();
 			const left = due - flt(ps.amount) - flt(ps.discount);
@@ -1446,7 +1483,9 @@ class VeneerScan {
 					: `<div class="vs-btns" style="margin-bottom:6px">
 						<button class="btn btn-sm ${extra_as(-left) === "round" ? "btn-primary" : "btn-default"} vs-xas" data-x="round" style="flex:1">${__("Round off")}<br><small>${__("Ledger barabar")}</small></button>
 						<button class="btn btn-sm ${extra_as(-left) === "credit" ? "btn-primary" : "btn-default"} vs-xas" data-x="credit" style="flex:1">${__("Advance")}<br><small>${__("Customer ke khate mein")}</small></button></div>
-						<span class="vs-bill">${extra_txt(-left)}</span>`);
+						<span class="vs-bill">${extra_txt(-left)}</span>
+						${(ps.open || []).length > picked.length + 1 ? `<div style="font-weight:normal">👆 ${__("Is customer ka aur bill bhi khula hai: upar tick karein to zyada paise us mein lagenge.")}</div>` : ""}`)
+				.append(split_txt());
 		};
 		this.$root.find(".vs-pcalc").on("click", ".vs-xas", (e) => { ps.extra_as = $(e.currentTarget).attr("data-x"); calc(); });
 		$amt.on("input", () => { ps.amt_touched = true; calc(); });
@@ -1493,6 +1532,7 @@ class VeneerScan {
 			const posting_date = this.$root.find(".vs-pdate").val() || null;
 			const file = (this.$root.find(".vs-pimg")[0].files || [])[0] || ps.file;
 			if (amount + discount <= 0) { frappe.msgprint(__("Amount likhein.")); return; }
+			if (amount <= 0 && picked.length) { frappe.msgprint(__("Sirf discount ek waqt mein ek hi bill par lagta hai. Doosre bill ka tick hata dein.")); return; }
 			const extra = flt(amount + discount - due, 2);
 			if (extra > 0.99 && (adv || discount > 0 || due <= 0.99)) { frappe.msgprint(__("Amount + discount baqi raqam se zyada hai.")); return; }
 			if (amount > 0 && online && !reference) { frappe.msgprint(__("Online payment ka Reference / Transaction ID likhna zaroori hai.")); return; }
@@ -1500,19 +1540,21 @@ class VeneerScan {
 				? `${online ? __("Online") : __("Cash")}: <b>${format_currency(amount)}</b>${discount ? `, ${__("Discount")}: <b>${format_currency(discount)}</b>` : ""}${online ? `<br>Ref: <b>${this.esc(reference)}</b> &middot; ${frappe.datetime.str_to_user(posting_date)}` : ""}`
 				: `${__("Sirf discount")}: <b>${format_currency(discount)}</b> (${__("koi paisa nahi")})`;
 			const extra_note = extra > 0.99 ? `<br><span class="vs-bill">${extra_txt(extra)}</span>` : "";
-			frappe.confirm(msg + extra_note, async () => {
+			frappe.confirm(msg + extra_note + split_txt(), async () => {
 				const image = file ? await this.shrink(file) : null;
 				const r = adv
 					? await frappe.call({ method: VS_API + "record_advance", freeze: true,
 						args: { sales_order: h.name, mode: this.pay_mode, amount, reference, image, posting_date: online ? posting_date : null } })
 					: await frappe.call({ method: VS_API + "record_payment", freeze: true,
 						args: { invoice: h.name, mode: this.pay_mode, amount, discount, reference, image, posting_date: online ? posting_date : null,
-							extra_as: extra > 0.99 ? extra_as(extra) : null } });
+							extra_as: extra > 0.99 ? extra_as(extra) : null, others: JSON.stringify(picked.map((b) => b.name)) } });
 				if (!r || !r.message) return;
 				frappe.msgprint(r.message.status === "pending"
 					? { title: __("Payment owner ko bhej di"), indicator: "orange", message: __("Owner ke confirm karne par darj hogi.") }
 					: { title: __("Payment darj ho gayi"), indicator: "green",
-						message: `${this.esc(r.message.name)}<br>${adv ? __("Project par ab baqi") : __("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}` });
+						message: `${this.esc(r.message.name)}<br>${(r.message.bills || []).length > 1
+							? r.message.bills.map((b) => `${short(b.name)}: ${b.outstanding > 0.99 ? `${__("baqi")} ${format_currency(b.outstanding)}` : `✓ ${__("poora")}`}`).join("<br>")
+							: `${adv ? __("Project par ab baqi") : __("Bill par ab baqi")}: ${format_currency(r.message.outstanding)}`}` });
 				if (this.pay_back && this.pay_back.npdone && this.np_result)
 					this.np_result.advance = { name: r.message.name, amount, status: r.message.status, mode: this.pay_mode };
 				this.pay_mode = null;
