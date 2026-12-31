@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.35.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.36.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -540,11 +540,83 @@ class VeneerScan {
 		this.render_projects(this.$root.find(".vs-list"), [this.proj], () => this.open_project(this.proj.project));
 	}
 
+	phone_btn(c, k) {
+		// the customer's main number (+ how many more) with a pencil; without one, a button to add it. Not for the walk-in customer.
+		if (/^walk/i.test(c.name || "")) return "";
+		const n = c.phones || [];
+		return n.length ? `<button class="btn btn-xs btn-default vs-cph" data-k="${k}">📞 ${this.esc(n[0])}${n.length > 1 ? ` +${n.length - 1}` : ""} ✎</button>`
+			: `<button class="btn btn-xs btn-warning vs-cph" data-k="${k}">📞 ${__("Number add karein")}</button>`;
+	}
+
+	cust_id(c) {
+		// the ID beside the name, unless it only repeats the name or the number shown on the button
+		return [c.customer_name, (c.phones || [])[0]].some((v) => (v || "").trim() === (c.name || "").trim()) ? "" : `<span class="vs-muted">${this.esc(c.name)}</span>`;
+	}
+
+	phone_dialog(c, done) {
+		// all numbers of one customer: the main one gets the bills on WhatsApp; any of them finds this account
+		let list = (c.phones || []).slice();
+		const manager = this.is_manager(), had = list.slice();
+		const d = new frappe.ui.Dialog({ title: __("Numbers: {0}", [this.esc(c.customer_name || c.name)]), fields: [{ fieldtype: "HTML", fieldname: "h" }],
+			primary_action_label: __("Save"), primary_action: () => {
+				const more = ($h.find(".vs-phin").val() || "").trim();
+				if (more && !add()) return;
+				if (!list.length) { frappe.msgprint(__("Kam az kam ek number likhein.")); return; }
+				frappe.call({ method: VS_API + "save_customer_phones", args: { customer: c.name, phones: JSON.stringify(list) }, freeze: true }).then((r) => {
+					const m = r.message;
+					if (!m) return;
+					if (m.taken) {
+						list = list.filter((x) => x !== m.taken.phone);
+						draw();
+						$h.find(".vs-pherr").html(`<b>${this.esc(m.taken.phone)}</b> ${__("pehle se")} <b>${this.esc(m.taken.customer_name)}</b> (${this.esc(m.taken.name)}) ${__("ka hai, is liye save nahi hua. Ho sakta hai ek hi banday ke do khatay hon.")}`);
+						return;
+					}
+					d.hide();
+					c.phones = m.phones;
+					frappe.show_alert({ message: __("Number save ho gaye"), indicator: "green" }, 5);
+					done();
+				});
+			} });
+		const $h = d.fields_dict.h.$wrapper;
+		const clean = (v) => {
+			let x = (v || "").replace(/\D/g, "").replace(/^0092/, "");
+			if (x.startsWith("92") && x.length === 12) x = x.slice(2);
+			if (x.length === 10 && x.startsWith("3")) x = "0" + x;
+			return /^03\d{9}$/.test(x) ? x : "";
+		};
+		const err = (t) => $h.find(".vs-pherr").text(t || "");
+		const add = () => {
+			const x = clean($h.find(".vs-phin").val());
+			if (!x) { err(__("Number sahi likhein, jaise 03001234567")); return false; }
+			if (!list.includes(x)) list.push(x);
+			$h.find(".vs-phin").val("");
+			err();
+			draw();
+			return true;
+		};
+		const draw = () => $h.find(".vs-phl").html(list.map((x, k) => `<div style="display:flex;gap:6px;align-items:center;border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-bottom:6px">
+			<b style="flex:1">${this.esc(x)}</b>
+			${k === 0 ? `<small style="color:var(--green-600)">✓ ${__("Main (WhatsApp)")}</small>` : manager || !had.length ? `<button class="btn btn-xs btn-default vs-phm" data-k="${k}">${__("Main banayein")}</button>` : ""}
+			${x === c.name ? `<small style="color:var(--text-muted)">ID</small>` : manager || !had.includes(x) ? `<button class="btn btn-xs btn-danger vs-phx" data-k="${k}">&times;</button>` : ""}</div>`).join("")
+			|| `<div style="color:var(--text-muted);margin-bottom:6px">${__("Abhi koi number nahi.")}</div>`);
+		$h.html(`<div class="vs-phl"></div><div style="display:flex;gap:6px"><input class="form-control vs-phin" inputmode="tel" placeholder="${__("Naya number, jaise 03001234567")}">
+			<button class="btn btn-default vs-pha" style="white-space:nowrap">+ ${__("Aur number")}</button></div><div class="vs-pherr" style="color:var(--red-600);margin-top:8px"></div>`);
+		draw();
+		$h.on("click", ".vs-pha", add);
+		$h.on("click", ".vs-phm", (e) => { const x = list.splice(cint($(e.currentTarget).attr("data-k")), 1)[0]; list.unshift(x); draw(); });
+		$h.on("click", ".vs-phx", (e) => { list.splice(cint($(e.currentTarget).attr("data-k")), 1); draw(); });
+		d.show();
+	}
+
 	render_customers($list, rows) {
 		$list.html(rows.map((c, i) => `<div class="vs-card vs-tap" data-i="${i}">
-			<b>${this.cname(c.customer_name, c.customer_ur)}</b> <span class="vs-muted">${this.esc(c.name)}</span>
+			<b>${this.cname(c.customer_name, c.customer_ur)}</b> ${this.cust_id(c)} ${this.phone_btn(c, i)}
 			${flt(c.credit) > 0.99 ? ` <span class="indicator-pill green">${__("Credit")} ${format_currency(c.credit)}</span>` : ""}
 			${flt(c.advance) > 0.99 ? ` <span class="indicator-pill blue">${__("Project advance")} ${format_currency(c.advance)}</span>` : ""}</div>`).join(""));
+		$list.find(".vs-cph").on("click", (e) => {
+			e.stopPropagation(); // the number, not picking the customer
+			this.phone_dialog(rows[cint($(e.currentTarget).attr("data-k"))], () => this.render_customers($list, rows));
+		});
 		$list.find(".vs-tap").on("click", (e) => {
 			this.target = rows[cint($(e.currentTarget).attr("data-i"))];
 			this.lines = [];
@@ -2107,7 +2179,7 @@ class VeneerScan {
 			<datalist id="vs-mmlist">${((this.np_data || {}).sheets || []).map((m) => `<option value="${this.esc(m)}">`).join("")}</datalist>
 			<div class="vs-card">
 				<div class="vs-sub" style="margin-top:0">1. ${__("Customer")}</div>
-				${c ? `<div><b>${this.cname(c.customer_name, c.customer_ur)}</b> <span class="vs-muted">${this.esc(c.name)}</span>
+				${c ? `<div><b>${this.cname(c.customer_name, c.customer_ur)}</b> <span class="vs-muted">${this.esc(c.name)}</span> ${c.phones ? this.phone_btn(c, 0) : ""}
 						${np.edit ? "" : `<button class="btn btn-xs btn-default vs-npcchg">${__("Badlein")}</button>`}</div>`
 					: `<input type="search" class="form-control vs-npcs" placeholder="${__("Customer ka naam ya phone")}">
 						<div class="vs-npclist"></div>
@@ -2153,12 +2225,14 @@ class VeneerScan {
 			const rows = r.message || [];
 			const $l = this.$root.find(".vs-npclist");
 			$l.html(rows.slice(0, 8).map((x, k) => `<div class="vs-card vs-tap vs-npcrow" data-k="${k}" style="padding:8px 10px;margin:6px 0 0">
-				<b>${this.cname(x.customer_name, x.customer_ur)}</b> <span class="vs-muted">${this.esc(x.name)}</span></div>`).join("")
+				<b>${this.cname(x.customer_name, x.customer_ur)}</b> ${this.cust_id(x)} ${this.phone_btn(x, k)}</div>`).join("")
 				|| `<div class="vs-muted">${__("Kuch nahi mila.")}</div>`);
+			$l.find(".vs-cph").on("click", (e) => { e.stopPropagation(); this.phone_dialog(rows[cint($(e.currentTarget).attr("data-k"))], () => load($cs.val())); });
 			$l.find(".vs-npcrow").on("click", (e) => { np.customer = rows[cint($(e.currentTarget).attr("data-k"))]; this.np_rerender(); });
 		});
 		$cs.on("input", () => { clearTimeout(t); t = setTimeout(() => load($cs.val()), 300); });
 		this.$root.find(".vs-npcchg").on("click", () => { np.customer = null; this.np_rerender(); });
+		this.$root.find(".vs-cph").on("click", () => this.phone_dialog(np.customer, () => this.np_rerender()));
 		this.$root.find(".vs-npnewc").on("click", () => this.new_customer((cust) => { np.customer = cust; this.np_rerender(); }));
 		// fields
 		this.$root.find(".vs-np-in").on("input", (e) => { np[$(e.currentTarget).attr("data-f")] = $(e.currentTarget).val(); this.np_calc(); });

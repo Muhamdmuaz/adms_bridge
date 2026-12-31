@@ -704,6 +704,16 @@ def customers(txt=None):
 	if txt:
 		or_filters = [["name", "like", f"%{txt}%"], ["customer_name", "like", f"%{txt}%"], ["mobile_no", "like", f"%{txt}%"],
 			["alias", "like", f"%{txt}%"]]
+		d = re.sub(r"\D", "", txt)
+		if len(d) >= 4:
+			# any other number of his, however it was typed (0300..., +92 300...)
+			d = re.sub(r"^(0092|92|0)(?=3)", "", d)
+			hit = frappe.db.sql_list("""select distinct l.link_name from `tabDynamic Link` l
+				join `tabContact Phone` p on p.parent = l.parent and p.parenttype = 'Contact'
+				where l.link_doctype = 'Customer' and l.parenttype = 'Contact' and regexp_replace(p.phone, '[^0-9]', '') like %s limit 50""",
+				("%" + d + "%",))
+			if hit:
+				or_filters.append(["name", "in", hit])
 	rows = frappe.get_list(
 		"Customer",
 		filters={"disabled": 0},
@@ -716,8 +726,10 @@ def customers(txt=None):
 		# money of theirs we still hold (paid more / advance / return): shown next to the name
 		bal = dict(frappe.db.sql("""select party, sum(debit - credit) from `tabGL Entry`
 			where party_type = 'Customer' and is_cancelled = 0 and party in %(p)s group by party""", {"p": [r.name for r in rows]}))
+		saved = _contact_phones([r.name for r in rows])
 		for r in rows:
 			r["credit"] = r["advance"] = 0
+			r["phones"] = _phones(r.name, r.mobile_no, saved.get(r.name))
 			if flt(bal.get(r.name)) < -0.99:
 				c = _customer_credit(r.name)
 				r["credit"], r["advance"] = c["free"], c["advance"]
@@ -1370,14 +1382,7 @@ def create_customer(customer_name, phone):
 	if not customer_name:
 		frappe.throw(_("Customer ka naam likhein."))
 	ph = _normalize_phone(phone)
-	fields = ["name", "customer_name", "mobile_no"]
-	existing = frappe.db.get_value("Customer", ph, fields, as_dict=True)
-	if not existing:
-		hit = frappe.get_all(
-			"Customer", filters={"mobile_no": ["in", [ph, "+92" + ph[1:], "92" + ph[1:], "+92-" + ph[1:]]]},
-			fields=fields, limit_page_length=1,
-		)
-		existing = hit[0] if hit else None
+	existing = _customer_by_phone(ph)  # also his second / third number: one person, one account
 	if existing:
 		return {"exists": True, "customer": existing}
 	doc = frappe.new_doc("Customer")
@@ -1390,6 +1395,97 @@ def create_customer(customer_name, phone):
 			doc.set(field, default)
 	doc.insert(set_name=ph)
 	return {"exists": False, "customer": {"name": doc.name, "customer_name": doc.customer_name, "mobile_no": ph}}
+
+
+def _phone_of(customer, mobile):
+	"""The number to use for a customer: the one written on him, else his ID when that is a phone number."""
+	for v in (mobile, customer):
+		try:
+			return _normalize_phone(v)
+		except Exception:
+			frappe.clear_messages()
+	return ""
+
+
+def _customer_by_phone(ph, exclude=None):
+	"""The customer who has this number: as his ID, his main number, or any other number saved on his contact."""
+	last = ph[-10:]
+	digits = "right(regexp_replace(ifnull({0}, ''), '[^0-9]', ''), 10) = %(last)s"
+	r = frappe.db.sql("""select c.name, c.customer_name, c.mobile_no from `tabCustomer` c
+		where c.name != %(no)s and (c.name = %(ph)s or """ + digits.format("c.mobile_no") + """
+			or c.name in (select l.link_name from `tabDynamic Link` l join `tabContact Phone` p on p.parent = l.parent and p.parenttype = 'Contact'
+				where l.link_doctype = 'Customer' and l.parenttype = 'Contact' and """ + digits.format("p.phone") + """))
+		order by c.disabled, c.name = %(ph)s desc limit 1""", {"no": exclude or "", "ph": ph, "last": last}, as_dict=True)
+	return r[0] if r else None
+
+
+def _contact_phones(customers):
+	"""{customer: [numbers saved on his contacts]}"""
+	out = {}
+	if customers:
+		for r in frappe.db.sql("""select l.link_name as customer, p.phone from `tabDynamic Link` l
+				join `tabContact Phone` p on p.parent = l.parent and p.parenttype = 'Contact'
+				where l.link_doctype = 'Customer' and l.parenttype = 'Contact' and l.link_name in %(c)s
+				order by p.is_primary_mobile_no desc, p.idx""", {"c": list(customers)}, as_dict=True):
+			out.setdefault(r.customer, []).append(r.phone)
+	return out
+
+
+def _phones(customer, mobile, saved):
+	"""All numbers of a customer, the main one first. A phone number that is his ID always counts."""
+	out = []
+	for v in [mobile] + list(saved or []) + [customer]:
+		ph = _phone_of("", v)
+		if ph and ph not in out:
+			out.append(ph)
+	return out
+
+
+@frappe.whitelist()
+def save_customer_phones(customer, phones):
+	"""Save all numbers of a customer, the main one (bills go to it on WhatsApp) first. His ID stays as it is.
+	Anyone here can add a number; taking one off or changing the main one is for the owner / manager. A number that
+	another customer already has is not saved: that customer is returned, so a double entry is noticed."""
+	_check_role()
+	old = frappe.db.get_value("Customer", customer, ["name", "customer_name", "mobile_no", "customer_primary_contact"], as_dict=True)
+	if not old:
+		frappe.throw(_("Customer nahi mila."))
+	new = []
+	for v in json.loads(phones) if isinstance(phones, str) and phones.strip().startswith("[") else (phones or []):
+		ph = _normalize_phone(v)
+		if ph not in new:
+			new.append(ph)
+	if not new:
+		frappe.throw(_("Kam az kam ek number likhein."))
+	had = _phones(customer, old.mobile_no, _contact_phones([customer]).get(customer))
+	if had and not _is_manager() and (set(had) - set(new) or new[0] != had[0]):
+		frappe.throw(_("Purana number sirf owner ya manager badal ya hata sakta hai. Aap naya number add kar sakte hain."), frappe.PermissionError)
+	for ph in new:
+		hit = _customer_by_phone(ph, exclude=customer) if ph not in had else None
+		if hit:
+			return {"taken": {"name": hit.name, "customer_name": hit.customer_name, "phone": ph}}
+	contact = old.customer_primary_contact
+	if not contact or not frappe.db.exists("Contact", contact):
+		contact = frappe.db.get_value("Dynamic Link", {"parenttype": "Contact", "link_doctype": "Customer", "link_name": customer}, "parent")
+	if contact:
+		c = frappe.get_doc("Contact", contact)
+	else:
+		c = frappe.new_doc("Contact")
+		c.first_name = old.customer_name
+		c.is_primary_contact = 1
+		c.append("links", {"link_doctype": "Customer", "link_name": customer})
+	other = [r.phone for r in c.phone_nos if not _phone_of("", r.phone)]  # a landline or foreign number stays
+	c.set("phone_nos", [])
+	for k, ph in enumerate(new + other):
+		c.append("phone_nos", {"phone": ph, "is_primary_mobile_no": 1 if k == 0 else 0})
+	c.flags.ignore_permissions = True
+	c.save()
+	frappe.db.set_value("Customer", customer, {"mobile_no": new[0], "customer_primary_contact": c.name})
+	frappe.clear_document_cache("Customer", customer)
+	if had != new:
+		frappe.get_doc("Customer", customer).add_comment("Info", "[Veneer Scan] {0}: {1} -> {2}".format(_("Phone numbers"),
+			", ".join(had) or "-", ", ".join(new)))
+	return {"name": customer, "phones": _phones(customer, new[0], new)}
 
 
 # ---------------------------------------------------------------- new project from scan (Project + Sales Order + bill)
@@ -2826,12 +2922,8 @@ def reject_return(credit_note, reason=None):
 
 
 def _wa_number(customer):
-	for v in (customer, frappe.db.get_value("Customer", customer, "mobile_no")):
-		try:
-			return "92" + _normalize_phone(v)[1:]
-		except Exception:
-			continue
-	return None
+	ph = _phone_of(customer, frappe.db.get_value("Customer", customer, "mobile_no"))
+	return "92" + ph[1:] if ph else None
 
 
 @frappe.whitelist()
