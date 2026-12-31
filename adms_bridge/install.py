@@ -13,6 +13,10 @@ CUSTOM_FIELDS = {
 	"Sales Order Item": DESIGN_FIELDS,
 	# the bill line's own copy is only for bills without a Sales Order: never copied from the order, which stays the one source
 	"Sales Invoice Item": [dict(f, no_copy=1) for f in DESIGN_FIELDS],
+	"Project": [
+		{"fieldname": "custom_received", "label": "Customer Material (Veneer Scan)", "fieldtype": "Long Text", "insert_after": "customer",
+			"hidden": 1, "read_only": 1, "no_copy": 1, "print_hide": 1},
+	],
 	"Employee Checkin": [
 		{
 			"fieldname": "adms_raw_time",

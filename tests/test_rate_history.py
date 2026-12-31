@@ -57,3 +57,20 @@ def test_kind_of_work_and_design_level():
 	assert [x["customer_name"] for x in r["same"]] == ["D", "C", "A"] and r["same"][2]["no_type"]  # face only: left out
 	assert r["own"] == []
 	assert len(rh.build(rows, "Fazi", w, V)["same"]) == 4
+
+
+def test_piece_bills_are_shown_per_sqft():
+	area = lambda q, *t, uom="No's", cf=1: round(rh.area_of(q, uom, cf, list(t)), 2)
+	assert area(3, "Sapelli + Maple", "29 x 21 x 3") == 12.69  # all the pieces
+	assert area(2, "23 x 7.5 x 4 (Side Drawers)", "23 x 7.5 x 2 (Center Drawers)") == 7.19  # 2 sets, all drawers listed
+	assert area(7, "Walnut + Maple", "29.75 x 15.75") == 22.78  # one piece, times 7
+	assert area(2, "42 x 42", uom="SQFT") == 24.5
+	assert area(6, "Top Round (Border 2.5 inches Zebrano)", "18.5 inches") == 14.26
+	assert area(2, "6 x 11 x 2", cf=0.638889) == 1.28  # kept by the scan form
+	assert area(80, "80 Rips") == 0
+	b = lambda *a, **k: rh.build([row("Q", *a, **k)], "Q", "Sapelli + Maple", V)["own"][0]
+	x = b("Sapelli + Maple<br>29 x 21 x 3", 4500, qty=3, uom="No's")
+	assert (x["unit"], x["rate"], x["piece_rate"], x["sqft"]) == ("sqft", 1064, 4500, 12.69) and x["net_rate"] == 0
+	assert b("Sapelli + Maple", 4500, qty=3, uom="No's")["unit"] == "piece"  # no size: stays as billed
+	assert b("Sapelli + Maple<br>23.5 x 23.5", 42000, qty=1, uom="No's")["unit"] == "piece"
+	assert rh.unit_of("RFT", 123.125, ["24.625 x 60"]) == "rft"

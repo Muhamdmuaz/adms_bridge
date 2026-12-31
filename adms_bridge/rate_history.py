@@ -18,6 +18,7 @@ SHADE = ("red", "white", "smoked", "silver", "olive", "tiger", "yellow", "gray")
 NOT_WOOD = set(FIGURE) | set(SHADE) | {"dye", "dyed", "black", "veneer", "straight", "flower", "rough", "short", "length", "quater",
 	"beam", "super", "golden", "figured", "european", "african", "amara", "amber", "burma", "santos", "wood", "pommele", "test",
 	"plain", "waste", "batch", "pine", "gum"}
+_ROUND = re.compile(r"\s*(\d+(?:\.\d+)?)\s*(?:inch|\")", re.I)
 _SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*[x*]\s*(\d+(?:\.\d+)?)(?:\s*[x*]\s*(\d+(?:\.\d+)?))?", re.I)
 
 
@@ -70,9 +71,11 @@ def woods(text, vocab):
 
 
 def unit_of(uom, qty, lines):
-	"""'sqft' or 'piece'. Older bills sometimes carry the wrong unit: 10.083 No's is sqft; 2 SQFT of 42 x 42 is pieces."""
+	"""'sqft', 'piece' or 'rft'. Older bills sometimes carry the wrong unit: 10.083 No's is sqft; 2 SQFT of 42 x 42 is pieces."""
 	qty = float(qty or 0)
 	whole = abs(qty - round(qty)) < 0.001
+	if (uom or "").upper() == "RFT":
+		return "rft"
 	if (uom or "").upper() != "SQFT":
 		return "piece" if whole else "sqft"
 	area = 0
@@ -81,6 +84,25 @@ def unit_of(uom, qty, lines):
 		if m:
 			area += float(m.group(1)) * float(m.group(2)) * float(m.group(3) or 1) / 144
 	return "piece" if whole and area > 2 * qty else "sqft"
+
+
+def area_of(qty, uom, cf, lines):
+	"""SQFT made on a line that was billed by the piece, from its sizes; 0 when the bill does not tell.
+	'29 x 21 x 3' gives all the pieces; '22 x 22' is one piece, times the qty; '18.5 inches' is a round, taken as its square."""
+	qty, cf = float(qty or 0), float(cf or 1)
+	if (uom or "").upper() != "SQFT" and abs(cf - 1) > 0.000001:
+		return qty * cf  # the scan form keeps the sqft here
+	area, pcs, told = 0, 0, False
+	for t in lines:
+		for m in _SIZE.finditer(t):
+			n = float(m.group(3) or 1)
+			told = told or bool(m.group(3))
+			area += float(m.group(1)) * float(m.group(2)) * n / 144
+			pcs += n
+	if not area:
+		m = next((m for m in (_ROUND.match(t) for t in lines) if m), None)
+		area = float(m.group(1)) ** 2 / 144 if m else 0
+	return area if told and pcs >= qty else area * qty
 
 
 def work_type(item):
@@ -131,9 +153,17 @@ def build(rows, customer, wood, vocab, limit=5, work=None, level=None):
 		label = _SIZE.split(label)[0].strip(" =-:") or r["item"]
 		sizes = [m.group(0) for m in (_SIZE.search(x) for x in lines) if m]
 		rate, net = float(r["rate"] or 0), float(r.get("net_rate") or 0)
+		unit, piece_rate, sqft = unit_of(r["uom"], r["qty"], lines), 0, 0
+		if unit == "piece":
+			# charged by the piece: shown per sqft so it can be compared, with the bill's own rate beside it
+			sqft = area_of(r["qty"], r["uom"], r.get("conversion_factor"), lines)
+			per = rate * float(r["qty"] or 0) / sqft if sqft else 0
+			if 0 < per <= 5000:  # more than that is not face making / pressing (a finished table, say)
+				unit, piece_rate, rate, net = "sqft", rate, round(per), net * per / rate if rate else 0
 		out = {"customer_name": r["customer_name"], "date": str(r["date"]), "invoice": r["invoice"], "project": r["project"] or "",
 			"item": r["item"], "wood": label, "sizes": sizes[:3], "more": max(len(sizes) - 3, 0), "qty": float(r["qty"] or 0),
-			"unit": unit_of(r["uom"], r["qty"], lines), "rate": rate, "net_rate": net if 0 < net < rate * 0.99 else 0,
+			"unit": unit, "rate": rate, "net_rate": round(net) if 0 < net < rate * 0.99 else 0,
+			"piece_rate": piece_rate, "sqft": round(sqft, 2) if piece_rate else 0,
 			"exact": like == 1, "row": r.get("row_name"), "level": r.get("level") or "", "image": r.get("image") or "",
 			"no_type": bool(work) and not r["wtype"]}
 		if mine:

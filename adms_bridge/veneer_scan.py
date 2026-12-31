@@ -1,4 +1,4 @@
-"""Veneer Scan (v0.35): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
+"""Veneer Scan (v0.40): scan a veneer bundle's sticker and send pieces to a project's Work Order or to a sale.
 
 The "Veneer Scan" desk page (/app/veneer-scan) calls the methods below.
 
@@ -372,10 +372,33 @@ def _veneer_attached(so_item):
 	return rows
 
 
+def _received(project):
+	"""What the customer left for a project that has no order yet: {rows: [{what, L, W, pcs}], note, by}. None if nothing."""
+	if not frappe.get_meta("Project").has_field("custom_received"):
+		return None
+	txt = frappe.db.get_value("Project", project, "custom_received")
+	return frappe._dict(json.loads(txt)) if txt else None
+
+
+def _intake_card(p, owner):
+	"""A project made only from the material the customer left: design, wood and rate are still to be written."""
+	rec = _received(p.name)
+	if not rec or frappe.db.exists("Sales Order", {"project": p.name, "docstatus": ["<", 2]}):
+		return None
+	manager = owner or _is_manager()
+	d = frappe.db.get_value("Project", p.name, ["expected_start_date", "creation"], as_dict=True)
+	return {"project": p.name, "project_name": p.project_name, "status": p.status, "customer": p.customer,
+		"customer_name": frappe.get_cached_value("Customer", p.customer, "customer_name") if p.customer else "",
+		"customer_ur": _cust_ur(p.customer), "date": str(d.expected_start_date or d.creation.date()),
+		"received": rec, "steps": [], "next": None, "warnings": [], "sales_orders": [], "lines": [], "unbilled": [],
+		"can_deliver": False, "can_close": False, "can_edit": False, "can_undo": False, "manager": manager,
+		"can_fill": p.status == "Open", "can_drop": p.status == "Open" and manager}
+
+
 def _project_card(p, owner, detail=True):
 	sos = _project_sos(p.name)
 	if not sos:
-		return None
+		return _intake_card(p, owner)
 	manager = owner or _is_manager()
 	lines, warnings = [], []
 	for s in sos:
@@ -511,7 +534,7 @@ def get_project(project):
 
 @frappe.whitelist()
 def projects_history(txt=None, show="all", start=0):
-	"""All projects that have a Sales Order, newest first, 25 at a time. show: all / open / delivery / complete / due."""
+	"""All projects that have a Sales Order (or material left by the customer), newest first, 25 at a time. show: all / open / delivery / complete / due."""
 	_check_role()
 	owner = _is_owner()
 	txt = (txt or "").strip().lower()
@@ -534,7 +557,7 @@ def projects_history(txt=None, show="all", start=0):
 			continue
 		if show == "delivery" and not card["can_deliver"]:
 			continue
-		if show == "due" and card["money"]["due"] <= 0.99:
+		if show == "due" and (not card.get("money") or card["money"]["due"] <= 0.99):
 			continue
 		out.append(card)
 		if len(out) >= 25:
@@ -1044,9 +1067,9 @@ def sale_edit_data(doctype, name):
 			ln = {"info": info, "pieces": flt(r.get("custom_pieces")) or _row_pieces(r), "rate": flt(r.rate), "strips": None, "csize": None}
 			m = _SIZE_LINE.match(txt[1]) if len(txt) > 1 else None
 			if (r.uom or "").upper() == "RFT" and m:
-				ln["strips"] = {"sl": m.group(1), "sw": m.group(2), "sc": cint(flt(m.group(3))), "rft": flt(m.group(4), 3)}
+				ln["strips"] = {"sl": _inch_text(m.group(1)), "sw": _inch_text(m.group(2)), "sc": cint(flt(m.group(3))), "rft": flt(m.group(4), 3)}
 			elif r.uom == BILL_UOM and cint(info.ask_size) and m:
-				ln["csize"] = {"L": m.group(1), "W": m.group(2), "BL": flt(m.group(1)), "BW": flt(m.group(2))}
+				ln["csize"] = {"L": _inch_text(m.group(1)), "W": _inch_text(m.group(2)), "BL": flt(m.group(1)), "BW": flt(m.group(2))}
 			lines.append(ln)
 		elif r.item_code == WASTE_ITEM:
 			wood = r.item_name or (txt[0] if txt else "")
@@ -1055,7 +1078,7 @@ def sale_edit_data(doctype, name):
 			for t in txt[1:]:
 				m = _SIZE_LINE.match(t)
 				if m:
-					sizes.append({"Ls": m.group(1), "Ws": m.group(2), "L": flt(m.group(1)), "W": flt(m.group(2)), "pcs": flt(m.group(3))})
+					sizes.append({"Ls": _inch_text(m.group(1)), "Ws": _inch_text(m.group(2)), "L": flt(m.group(1)), "W": flt(m.group(2)), "pcs": flt(m.group(3))})
 			waste.append({"wood_item": item or wood, "sizes": sizes, "sqft": flt(r.stock_qty or r.qty, 3),
 				"pieces": flt(sum(z["pcs"] for z in sizes), 3), "rate": flt(r.rate)})
 		else:
@@ -1536,7 +1559,7 @@ def rate_history(customer=None, wood=None, kind="work", project=None, work=None,
 		design = """, coalesce(nullif(soi.custom_design_level, ''), sii.custom_design_level) as level,
 			coalesce(nullif(soi.custom_design_image, ''), sii.custom_design_image) as image"""
 	rows = frappe.db.sql("""select sii.name as row_name, si.customer, si.customer_name, si.posting_date as date, si.name as invoice, si.project,
-			sii.item_code, sii.item_name as item, sii.description as text, sii.qty, sii.uom, sii.rate, sii.net_rate,
+			sii.item_code, sii.item_name as item, sii.description as text, sii.qty, sii.uom, sii.conversion_factor, sii.rate, sii.net_rate,
 			i.has_batch_no, i.item_group""" + design + """
 		from `tabSales Invoice Item` sii
 			join `tabSales Invoice` si on si.name = sii.parent
@@ -1820,16 +1843,85 @@ def _project_name(customer_name, title, date, exclude=None):
 	return name
 
 
+def _received_json(d):
+	"""The material rows of the 'only material came' form, checked, as the project's stored text."""
+	rows = []
+	for z in d.rows or []:
+		z = frappe._dict(z)
+		L, W, pcs, what = _parse_inch(z.L), _parse_inch(z.W), flt(z.pcs), (z.what or "").strip()[:80]
+		if not (what or L or W):
+			continue
+		if not (L > 0 and W > 0 and pcs > 0):
+			frappe.throw(_("{0}: size aur kitne piece, dono likhein.").format(what or _("Maal")))
+		rows.append({"what": what, "L": flt(L, 4), "W": flt(W, 4), "pcs": pcs})
+	if not rows:
+		frappe.throw(_("Kam az kam ek size likhein."))
+	return json.dumps({"rows": rows, "note": (d.note or "").strip()[:500], "by": _user_label(frappe.session.user)}, ensure_ascii=False)
+
+
+def _intake_check(project):
+	"""An open project that only has the customer's material on it so far."""
+	p = frappe.get_doc("Project", project)
+	if p.status != "Open" or not _received(project):
+		frappe.throw(_("Project {0} mein maal wali entry khuli nahi hai; page dobara kholein.").format(project))
+	if frappe.db.exists("Sales Order", {"project": project, "docstatus": ["<", 2]}):
+		frappe.throw(_("Project {0} ka order pehle ban chuka hai; page dobara kholein.").format(project))
+	return p
+
+
 @frappe.whitelist()
-def create_project(data):
+def save_intake(data, project=None):
+	"""The customer left his sheets / pieces: a project with only his name and the sizes, no order and no bill. Wood, design
+	and rate are written later (create_project with this project). With project: correct what was written."""
+	_check_role()
+	d = frappe._dict(json.loads(data) if isinstance(data, str) else (data or {}))
+	if not frappe.get_meta("Project").has_field("custom_received"):
+		frappe.throw(_("ERP mein 'custom_received' field nahi bani."))
+	rec = _received_json(d)
+	if project:
+		p = _intake_check(project)
+	else:
+		if not d.customer or not frappe.db.exists("Customer", d.customer):
+			frappe.throw(_("Customer chunein."))
+		p = frappe.get_doc({"doctype": "Project", "customer": d.customer, "status": "Open", "expected_start_date": nowdate(),
+			"company": frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company")})
+	cname = frappe.db.get_value("Customer", p.customer, "customer_name") or p.customer
+	p.project_name = _project_name(cname, d.title, frappe.utils.formatdate(p.expected_start_date or nowdate(), "dd/MM/yyyy"), exclude=project)
+	p.custom_received = rec
+	p.flags.ignore_permissions = True
+	p.save()
+	if not project and not _is_owner():
+		_notify_owners(_("{0} ne {1} ka maal likha ({2}): design aur rate baqi hai").format(
+			_user_label(frappe.session.user), cname, p.name), "Project", p.name)
+	return {"project": p.name, "project_name": p.project_name}
+
+
+@frappe.whitelist()
+def drop_intake(project):
+	"""The customer took his material back: the project is cancelled, nothing is deleted. Owner / manager."""
+	_check_role()
+	if not _is_manager():
+		frappe.throw(_("Ye sirf owner ya manager kar sakta hai."), frappe.PermissionError)
+	p = _intake_check(project)
+	p.status = "Cancelled"
+	p.flags.ignore_permissions = True
+	p.save()
+	p.add_comment("Info", "[Veneer Scan] " + _("Customer ka maal wapis / kaam nahi hua: project band kiya."))
+	return {"project": p.name}
+
+
+@frappe.whitelist()
+def create_project(data, project=None):
 	"""New project from scan: Project + Sales Order (submitted) + its bill. data = {customer, title, lines, discount, note}.
 	lines: {kind: work, item_code, wood, customer_sheet, sizes: [{L, W, pcs, sL, sW}], rate}
 	       {kind: sheet, mm, company, qty, rate}
 	       {kind: veneer, item_code | waste + wood, sizes: [{L, W, pcs}] or sqft, rate}
-	The owner's / a manager's bill is submitted at once (full amount, discount shown on it); anyone else's stays a draft."""
+	The owner's / a manager's bill is submitted at once (full amount, discount shown on it); anyone else's stays a draft.
+	project: a project that so far has only the customer's material (save_intake); the order goes on it."""
 	_check_role()
 	d = frappe._dict(json.loads(data) if isinstance(data, str) else (data or {}))
-	customer = d.customer
+	proj = _intake_check(project) if project else None
+	customer = proj.customer if proj else d.customer
 	if not customer or not frappe.db.exists("Customer", customer):
 		frappe.throw(_("Customer chunein."))
 	company = frappe.defaults.get_user_default("Company") or frappe.db.get_single_value("Global Defaults", "default_company")
@@ -1841,12 +1933,15 @@ def create_project(data):
 		frappe.throw(_("Note likhna zaroori hai."))
 	title = (d.title or "").strip()
 	cname = frappe.db.get_value("Customer", customer, "customer_name") or customer
-	pname = _project_name(cname, title, frappe.utils.formatdate(today, "dd/MM/yyyy"))
+	pname = _project_name(cname, title, frappe.utils.formatdate(proj and proj.expected_start_date or today, "dd/MM/yyyy"), exclude=project)
 
-	proj = frappe.get_doc({"doctype": "Project", "project_name": pname, "customer": customer, "company": company,
-		"status": "Open", "expected_start_date": today})
+	if proj:
+		proj.project_name = pname
+	else:
+		proj = frappe.get_doc({"doctype": "Project", "project_name": pname, "customer": customer, "company": company,
+			"status": "Open", "expected_start_date": today})
 	proj.flags.ignore_permissions = True
-	proj.insert()
+	proj.save()
 
 	so = frappe.new_doc("Sales Order")
 	so.update({"customer": customer, "company": company, "transaction_date": today, "delivery_date": delivery,
@@ -1917,16 +2012,16 @@ def _parse_sizes(txt):
 	for t in txt:
 		m = _SIZE_LINE.match(t)
 		if m:
-			sizes.append({"L": m.group(1), "W": m.group(2), "pcs": m.group(3), "sL": "", "sW": "", "sqft": flt(m.group(4), 3)})
+			sizes.append({"L": _inch_text(m.group(1)), "W": _inch_text(m.group(2)), "pcs": m.group(3), "sL": "", "sW": "", "sqft": flt(m.group(4), 3)})
 			continue
 		m = _SIZE_LINE_NOSQFT.match(t)
 		if m:
-			sizes.append({"L": m.group(1), "W": m.group(2), "pcs": m.group(3), "sL": "", "sW": "",
+			sizes.append({"L": _inch_text(m.group(1)), "W": _inch_text(m.group(2)), "pcs": m.group(3), "sL": "", "sW": "",
 				"sqft": flt(flt(m.group(1)) * flt(m.group(2)) * flt(m.group(3)) / 144, 3)})
 			continue
 		m = _SHEET_LINE.match(t)
 		if m and sizes:
-			sizes[-1]["sL"], sizes[-1]["sW"], cs = m.group(1), m.group(2), 1
+			sizes[-1]["sL"], sizes[-1]["sW"], cs = _inch_text(m.group(1)), _inch_text(m.group(2)), 1
 			continue
 		return [], 0, False
 	if cs:
@@ -2102,12 +2197,26 @@ WASTE_WAREHOUSE = "Veneer Department - UTPL"
 
 
 def _parse_inch(v):
-	"""Their size notation: '40-3' or '40.3' means 40 3/8 inch; anything else is read as a plain number."""
+	"""Their size notation: '40-3' or '40.3' means 40 3/8 inch; anything else is read as a plain number.
+	A number (not text) was already worked out by the page and stays as it is."""
+	if isinstance(v, (int, float)):
+		return flt(v)
 	txt = str(v if v is not None else "").strip()
 	m = re.fullmatch(r"(\d+)(?:[-.]([0-7]))?", txt)
 	if m:
 		return flt(m.group(1)) + (flt(m.group(2)) / 8 if m.group(2) else 0)
 	return flt(txt)
+
+
+def _inch_text(v):
+	"""A saved size (decimal inches) as text that _parse_inch reads back as the same size: 14.5 -> '14-4' (as '14.5' it would
+	become 14 5/8), 20.7 -> '20.70'."""
+	v = flt(v, 4)
+	whole, eighths = int(v), (v - int(v)) * 8
+	if abs(eighths - round(eighths)) < 0.0001:
+		return "{0}-{1}".format(whole, int(round(eighths))) if eighths > 0.0001 else str(whole)
+	txt = "{0:g}".format(v)
+	return txt + "0" if len(txt.split(".")[-1]) == 1 else txt
 
 
 def _waste_back(waste):
