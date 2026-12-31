@@ -1443,7 +1443,8 @@ def _phones(customer, mobile, saved):
 
 @frappe.whitelist()
 def save_customer_phones(customer, phones):
-	"""Save all numbers of a customer, the main one (bills go to it on WhatsApp) first. His ID stays as it is.
+	"""Save all numbers of a customer, the main one (bills go to it on WhatsApp) first. The main number is also his ID:
+	the record is renamed to it, and ERPNext moves every bill, payment and project along. The old number stays saved.
 	Anyone here can add a number; taking one off or changing the main one is for the owner / manager. A number that
 	another customer already has is not saved: that customer is returned, so a double entry is noticed."""
 	_check_role()
@@ -1485,7 +1486,16 @@ def save_customer_phones(customer, phones):
 	if had != new:
 		frappe.get_doc("Customer", customer).add_comment("Info", "[Veneer Scan] {0}: {1} -> {2}".format(_("Phone numbers"),
 			", ".join(had) or "-", ", ".join(new)))
-	return {"name": customer, "phones": _phones(customer, new[0], new)}
+	name = customer
+	if customer != new[0]:
+		if frappe.db.exists("Customer", new[0]):
+			# only when both records had this number before: never merge two accounts
+			frappe.msgprint(_("Number save ho gaye, lekin ID nahi badli: {0} pehle se ek aur customer ki ID hai.").format(new[0]))
+		else:
+			from frappe.model.rename_doc import rename_doc
+
+			name = rename_doc("Customer", customer, new[0], force=True, ignore_permissions=True, show_alert=False)
+	return {"name": name, "old": customer, "phones": _phones(name, new[0], new)}
 
 
 # ---------------------------------------------------------------- new project from scan (Project + Sales Order + bill)

@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.36.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.37.0"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -573,6 +573,7 @@ class VeneerScan {
 					}
 					d.hide();
 					c.phones = m.phones;
+					c.name = m.name;  // the main number is his ID
 					frappe.show_alert({ message: __("Number save ho gaye"), indicator: "green" }, 5);
 					done();
 				});
@@ -596,8 +597,8 @@ class VeneerScan {
 		};
 		const draw = () => $h.find(".vs-phl").html(list.map((x, k) => `<div style="display:flex;gap:6px;align-items:center;border:1px solid var(--border-color);border-radius:8px;padding:8px 10px;margin-bottom:6px">
 			<b style="flex:1">${this.esc(x)}</b>
-			${k === 0 ? `<small style="color:var(--green-600)">✓ ${__("Main (WhatsApp)")}</small>` : manager || !had.length ? `<button class="btn btn-xs btn-default vs-phm" data-k="${k}">${__("Main banayein")}</button>` : ""}
-			${x === c.name ? `<small style="color:var(--text-muted)">ID</small>` : manager || !had.includes(x) ? `<button class="btn btn-xs btn-danger vs-phx" data-k="${k}">&times;</button>` : ""}</div>`).join("")
+			${k === 0 ? `<small style="color:var(--green-600)">✓ ${__("Main (ID, WhatsApp)")}</small>` : manager || !had.length ? `<button class="btn btn-xs btn-default vs-phm" data-k="${k}">${__("Main banayein")}</button>` : ""}
+			${manager || !had.includes(x) ? `<button class="btn btn-xs btn-danger vs-phx" data-k="${k}">&times;</button>` : ""}</div>`).join("")
 			|| `<div style="color:var(--text-muted);margin-bottom:6px">${__("Abhi koi number nahi.")}</div>`);
 		$h.html(`<div class="vs-phl"></div><div style="display:flex;gap:6px"><input class="form-control vs-phin" inputmode="tel" placeholder="${__("Naya number, jaise 03001234567")}">
 			<button class="btn btn-default vs-pha" style="white-space:nowrap">+ ${__("Aur number")}</button></div><div class="vs-pherr" style="color:var(--red-600);margin-top:8px"></div>`);
