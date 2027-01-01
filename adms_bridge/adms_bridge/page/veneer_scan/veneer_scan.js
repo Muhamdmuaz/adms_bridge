@@ -9,7 +9,7 @@ frappe.pages["veneer-scan"].on_page_show = function (wrapper) {
 };
 
 const VS_API = "adms_bridge.veneer_scan.";
-const VS_VERSION = "0.40.1"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
+const VS_VERSION = "0.40.2"; // must match adms_bridge.__version__: an older page kept by the browser asks to reload
 
 class VeneerScan {
 	constructor(page) {
@@ -694,7 +694,7 @@ class VeneerScan {
 		return `<div class="vs-target vs-green-bg"><div><b>${__("Sale")}: ${this.cname(this.target.customer_name, this.target.customer_ur)}</b> <span>${this.esc(this.target.name)}</span>
 				${this.edit ? ` <button class="btn btn-xs btn-default vs-chcust">${__("Customer badlein")}</button>` : ""}</div>
 			${cr > 0.99 ? `<div>${__("Customer ka credit")}: <b>${format_currency(cr)}</b>${owner
-				? ` <button class="btn btn-xs btn-default vs-refund">${__("Wapis bhejein")}</button> <button class="btn btn-xs btn-default vs-link">${__("Project/Bill se jorein")}</button>` : ""}</div>` : ""}
+				? `${flt(this.target.refundable) > 0.99 ? ` <button class="btn btn-xs btn-default vs-refund">${__("Wapis bhejein")}</button>` : ""} <button class="btn btn-xs btn-default vs-link">${__("Project/Bill se jorein")}</button>` : ""}</div>` : ""}
 			${ad > 0.99 ? `<div><small>${__("Project advance")}: ${format_currency(ad)}</small></div>` : ""}</div>`;
 	}
 
@@ -727,8 +727,8 @@ class VeneerScan {
 		});
 		this.$root.find(".vs-chcust").on("click", () => this.change_customer());
 		this.$root.find(".vs-scan").on("click", () => this.open_camera());
-		const upd = (c) => { this.target.credit = c.free; this.target.advance = c.advance; this.render(); };
-		this.$root.find(".vs-refund").on("click", () => this.refund_dialog(this.target.name, flt(this.target.credit), upd));
+		const upd = (c) => { this.target.credit = c.loose; this.target.refundable = c.free; this.target.advance = c.advance; this.render(); };
+		this.$root.find(".vs-refund").on("click", () => this.refund_dialog(this.target.name, flt(this.target.refundable), upd));
 		this.$root.find(".vs-link").on("click", () => this.link_dialog(this.target.name, upd));
 		const open = () => { const v = this.$root.find(".vs-code").val(); if (v) this.lookup(v); };
 		this.$root.find(".vs-open").on("click", open);
@@ -1675,7 +1675,7 @@ class VeneerScan {
 			const c = r.message || {};
 			const $b = this.$root.find(".vs-credit-box");
 			if (!$b.length || this.bill !== h) return;
-			const free = flt(c.free), adv = flt(c.advance);
+			const free = flt(c.loose), back = flt(c.free), adv = flt(c.advance);
 			if (free <= 0.99 && adv <= 0.99) { $b.empty(); return; }
 			$b.html(`<div class="vs-card" style="border-left:4px solid var(--green-500)">
 				${free > 0.99 ? `<div>💰 ${__("Customer ka credit")}: <b>${format_currency(free)}</b></div>
@@ -1684,7 +1684,7 @@ class VeneerScan {
 				${due > 0.99 ? `<button class="btn btn-success btn-sm vs-cadj" style="width:100%;margin-top:6px">${__("Credit se adjust karein")}<br>
 					<small>${__("Customer ka credit aur is bill ke project ka advance is bill mein lagega, naya paisa nahi")}</small></button>` : ""}
 				${free > 0.99 && (due <= 0.99 || owner) ? `<div class="vs-btns" style="margin-top:6px">
-					${owner ? `<button class="btn btn-default btn-sm vs-cref" style="flex:1">${__("Wapis bhejein")}</button>
+					${owner ? `${back > 0.99 ? `<button class="btn btn-default btn-sm vs-cref" style="flex:1">${__("Wapis bhejein")}</button>` : ""}
 						<button class="btn btn-default btn-sm vs-clink" style="flex:1">${__("Project/Bill se jorein")}</button>` : ""}
 					${due <= 0.99 ? `<button class="btn btn-default btn-sm vs-ckeep" style="flex:1">${__("Credit hi rehne dein")}</button>` : ""}</div>` : ""}</div>`);
 			$b.find(".vs-cadj").on("click", () => frappe.confirm(__("{0} ka credit bill {1} par lagayein?", [this.esc(h.customer_name), h.name]), () =>
@@ -1696,7 +1696,7 @@ class VeneerScan {
 					this.pay_state = null;
 					this.render();
 				})));
-			$b.find(".vs-cref").on("click", () => this.refund_dialog(h.customer, free, () => this.render()));
+			$b.find(".vs-cref").on("click", () => this.refund_dialog(h.customer, back, () => this.render()));
 			$b.find(".vs-clink").on("click", () => this.link_dialog(h.customer, () => { this.pay_state = null; this.render(); }));
 			$b.find(".vs-ckeep").on("click", () => {
 				frappe.show_alert({ message: __("Credit customer ke khate mein rahega, agle bill mein kaam aayega."), indicator: "blue" }, 5);

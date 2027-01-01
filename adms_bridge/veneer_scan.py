@@ -486,7 +486,7 @@ def _project_card(p, owner, detail=True):
 			fields=["name", "docstatus", "rounded_total", "grand_total", "outstanding_amount"], order_by="posting_date asc, creation asc")]
 	if owner:
 		# the customer's loose money (an advance or extra payment not tied to any project / bill): can be joined here
-		card["credit"] = _customer_credit(sos[0].customer)["free"] if p.status != "Completed" else 0
+		card["credit"] = _customer_credit(sos[0].customer)["loose"] if p.status != "Completed" else 0
 	card["can_undo"] = owner and (p.status == "Completed" or some_delivered or any(w["docstatus"] == 1 for l in lines for w in l["work_orders"]))
 	if detail:
 		card["lines"] = lines
@@ -747,15 +747,18 @@ def customers(txt=None):
 	)
 	if rows:
 		# money of theirs we still hold (paid more / advance / return): shown next to the name
-		bal = dict(frappe.db.sql("""select party, sum(debit - credit) from `tabGL Entry`
-			where party_type = 'Customer' and is_cancelled = 0 and party in %(p)s group by party""", {"p": [r.name for r in rows]}))
+		# (also when he owes more than that on another bill: it is still there to be put on a bill)
+		held = set(frappe.db.sql_list("""select party from `tabPayment Ledger Entry`
+			where party_type = 'Customer' and delinked = 0 and account_type = 'Receivable' and party in %(p)s
+			group by party, against_voucher_type, against_voucher_no having sum(amount) < -0.99""", {"p": [r.name for r in rows]}))
 		saved = _contact_phones([r.name for r in rows])
 		for r in rows:
 			r["credit"] = r["advance"] = 0
 			r["phones"] = _phones(r.name, r.mobile_no, saved.get(r.name))
-			if flt(bal.get(r.name)) < -0.99:
+			r["refundable"] = 0
+			if r.name in held:
 				c = _customer_credit(r.name)
-				r["credit"], r["advance"] = c["free"], c["advance"]
+				r["credit"], r["advance"], r["refundable"] = c["loose"], c["advance"], c["free"]
 	return rows
 
 
@@ -3450,15 +3453,15 @@ def _credit_vouchers(customer):
 
 
 def _customer_credit(customer, vouchers=False):
-	"""free: the customer's money not tied to anything (shown as Credit, can be paid back); advance: paid for an
-	open project; open: both, what can go on a bill; net: what we owe him after all his bills."""
+	"""loose: the customer's money not tied to anything (shown as Credit, can go on any of his bills), even when he owes
+	more than that on another bill; free: the part of it that can be paid back to him; advance: paid for an open project; open: both, what can go on a bill; net: what we owe him after all his bills."""
 	bal = flt(frappe.db.sql("""select sum(debit - credit) from `tabGL Entry`
 		where party_type = 'Customer' and party = %s and is_cancelled = 0""", (customer,))[0][0])
 	vs = _credit_vouchers(customer)
 	free = flt(sum(v.amount for v in vs if v.kind == "credit"), 2)
 	adv = flt(sum(v.amount for v in vs if v.kind == "advance"), 2)
 	net = max(flt(-bal, 2), 0)
-	out = {"open": flt(free + adv, 2), "free": min(free, net), "advance": adv, "net": net,
+	out = {"open": flt(free + adv, 2), "loose": free, "free": min(free, net), "advance": adv, "net": net,
 		"projects": sorted({v.project for v in vs if v.project})}
 	if vouchers:
 		out["vouchers"] = [{"vt": v.vt, "vn": v.vn, "amount": v.amount, "kind": v.kind, "project": v.project,
